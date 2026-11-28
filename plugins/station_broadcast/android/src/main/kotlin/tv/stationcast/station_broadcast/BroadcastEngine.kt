@@ -14,7 +14,6 @@ import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.media.MediaRecorder
-import android.net.Uri
 import android.os.Build
 import android.util.Size
 import androidx.annotation.RequiresPermission
@@ -28,6 +27,8 @@ import io.github.thibaultbee.streampack.core.streamers.dual.cameraDualStreamer
 import io.github.thibaultbee.streampack.core.streamers.single.VideoConfig
 import io.github.thibaultbee.streampack.core.elements.encoders.VideoCodecConfig
 import io.github.thibaultbee.streampack.ext.srt.configuration.mediadescriptor.SrtMediaDescriptor
+import io.github.thibaultbee.srtdroid.core.models.SrtUrl
+import io.github.thibaultbee.srtdroid.core.enums.Transtype
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.*
@@ -64,7 +65,7 @@ class BroadcastEngine(private val context: Context) {
         }
     )
 
-    private fun buildSrtUri(
+    private fun buildSrtDescriptor(
         host: String,
         port: Int,
         streamId: String?,
@@ -72,24 +73,26 @@ class BroadcastEngine(private val context: Context) {
         latencyMs: Int?,
         videoBitrate: Int,
         audioBitrate: Int
-    ): String {
-        val totalBytesPerSecond = maxOf(1, (videoBitrate + audioBitrate) / 8)
+    ): SrtMediaDescriptor {
+        val totalBytesPerSecond = maxOf(1, (videoBitrate + audioBitrate) / 8).toLong()
         val latency = (latencyMs ?: 500).coerceAtLeast(100)
-        val builder = Uri.Builder()
-            .scheme("srt")
-            .authority("$host:$port")
-            .appendQueryParameter("mode", "caller")
-            .appendQueryParameter("transtype", "live")
-            .appendQueryParameter("latency", latency.toString())
-            .appendQueryParameter("peerlatency", latency.toString())
-            .appendQueryParameter("rcvlatency", latency.toString())
-            .appendQueryParameter("tlpktdrop", "1")
-            .appendQueryParameter("maxbw", (totalBytesPerSecond * 3 / 2).toString())
-            .appendQueryParameter("inputbw", totalBytesPerSecond.toString())
-            .appendQueryParameter("oheadbw", "25")
-        if (!streamId.isNullOrEmpty()) builder.appendQueryParameter("streamid", streamId)
-        if (!passphrase.isNullOrEmpty()) builder.appendQueryParameter("passphrase", passphrase)
-        return builder.build().toString()
+        return SrtMediaDescriptor(
+            SrtUrl(
+                hostname = host,
+                port = port,
+                latencyInMs = latency,
+                peerLatencyInMs = latency,
+                receiverLatencyInMs = latency,
+                maxBandwidth = totalBytesPerSecond * 3 / 2,
+                inputBandwidth = totalBytesPerSecond,
+                overheadBandwidth = 25,
+                enableTooLatePacketDrop = true,
+                passphrase = passphrase,
+                streamId = streamId,
+                mode = SrtUrl.Mode.CALLER,
+                transtype = Transtype.LIVE
+            )
+        )
     }
 
     var streamer: DualStreamer? = null
@@ -329,16 +332,14 @@ class BroadcastEngine(private val context: Context) {
                 else -> {
                     val streamVideoBitrate = (args["videoBitrateBps"] as Number?)?.toInt() ?: 3_000_000
                     val streamAudioBitrate = (args["audioBitrateBps"] as Number?)?.toInt() ?: 128_000
-                    val descriptor = SrtMediaDescriptor(
-                        buildSrtUri(
-                            host = requireNotNull(args["host"] as String?) { "host required" },
-                            port = (args["port"] as Number? ?: 9000).toInt(),
-                            streamId = (args["streamId"] as String?)?.ifEmpty { null },
-                            passphrase = (args["passphrase"] as String?)?.ifEmpty { null },
-                            latencyMs = (args["latencyMs"] as Number?)?.toInt(),
-                            videoBitrate = streamVideoBitrate,
-                            audioBitrate = streamAudioBitrate
-                        )
+                    val descriptor = buildSrtDescriptor(
+                        host = requireNotNull(args["host"] as String?) { "host required" },
+                        port = (args["port"] as Number? ?: 9000).toInt(),
+                        streamId = (args["streamId"] as String?)?.ifEmpty { null },
+                        passphrase = (args["passphrase"] as String?)?.ifEmpty { null },
+                        latencyMs = (args["latencyMs"] as Number?)?.toInt(),
+                        videoBitrate = streamVideoBitrate,
+                        audioBitrate = streamAudioBitrate
                     )
                     current.first.startStream(descriptor)
                 }

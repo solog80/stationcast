@@ -170,7 +170,7 @@ class BroadcastController extends Notifier<BroadcastUiState> {
   }
 
   Future<void> goLive(DestinationPreset preset) async {
-    if (state.isLive || state.isBusy) return;
+    if (_stopping || state.isLive || state.isBusy) return;
     _wantLive = true;
     final encoder = await ref.read(encoderSettingsProvider.future);
     state = state.copyWith(
@@ -201,6 +201,13 @@ class BroadcastController extends Notifier<BroadcastUiState> {
     if (_stopping) return;
     _stopping = true;
     _wantLive = false;
+    // Make STOP responsive immediately; the native stop can take a few seconds.
+    state = state.copyWith(
+      connection: BroadcastConnectionState.stopped,
+      clearLiveSince: true,
+      reconnectAttempt: 0,
+      isRecording: false,
+    );
     try {
       await _plugin.stopStream().timeout(const Duration(seconds: 8));
     } catch (e) {

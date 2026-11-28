@@ -83,6 +83,7 @@ class BroadcastEngine(private val context: Context) {
                 latencyInMs = latency,
                 peerLatencyInMs = latency,
                 receiverLatencyInMs = latency,
+                maxBandwidth = totalBytesPerSecond * 3 / 2,
                 enableTooLatePacketDrop = true,
                 passphrase = passphrase,
                 streamId = streamId,

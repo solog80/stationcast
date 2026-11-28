@@ -81,16 +81,10 @@ class BroadcastEngine(private val context: Context) {
                 hostname = host,
                 port = port,
                 latencyInMs = latency,
-                peerLatencyInMs = latency,
-                receiverLatencyInMs = latency,
-                maxBandwidth = totalBytesPerSecond * 3 / 2,
-                inputBandwidth = totalBytesPerSecond,
-                overheadBandwidth = 25,
                 enableTooLatePacketDrop = true,
                 passphrase = passphrase,
                 streamId = streamId,
-                mode = SrtUrl.Mode.CALLER,
-                transtype = Transtype.LIVE
+                mode = SrtUrl.Mode.CALLER
             )
         )
     }

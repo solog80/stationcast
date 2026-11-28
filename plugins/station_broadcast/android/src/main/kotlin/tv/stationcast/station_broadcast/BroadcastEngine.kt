@@ -10,9 +10,11 @@ import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaCodec
+import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.media.MediaRecorder
+import android.net.Uri
 import android.os.Build
 import android.util.Size
 import androidx.annotation.RequiresPermission
@@ -24,6 +26,7 @@ import io.github.thibaultbee.streampack.core.streamers.single.AudioConfig
 import io.github.thibaultbee.streampack.core.streamers.dual.DualStreamer
 import io.github.thibaultbee.streampack.core.streamers.dual.cameraDualStreamer
 import io.github.thibaultbee.streampack.core.streamers.single.VideoConfig
+import io.github.thibaultbee.streampack.core.elements.encoders.VideoCodecConfig
 import io.github.thibaultbee.streampack.ext.srt.configuration.mediadescriptor.SrtMediaDescriptor
 import java.io.File
 import java.text.SimpleDateFormat
@@ -38,6 +41,56 @@ import kotlinx.coroutines.launch
 
 /** StreamPack-based broadcast engine: camera+mic capture, SRT publish. */
 class BroadcastEngine(private val context: Context) {
+
+    private fun cbrVideoConfig(
+        mimeType: String,
+        bitrate: Int,
+        resolution: Size,
+        fps: Int
+    ): VideoConfig = VideoConfig(
+        mimeType = mimeType,
+        startBitrate = bitrate,
+        resolution = resolution,
+        fps = fps,
+        profile = VideoCodecConfig.getBestProfile(mimeType),
+        customize = { _ ->
+            try {
+                setInteger(
+                    MediaFormat.KEY_BITRATE_MODE,
+                    MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
+                )
+            } catch (_: Throwable) {
+            }
+        }
+    )
+
+    private fun buildSrtUri(
+        host: String,
+        port: Int,
+        streamId: String?,
+        passphrase: String?,
+        latencyMs: Int?,
+        videoBitrate: Int,
+        audioBitrate: Int
+    ): String {
+        val totalBytesPerSecond = maxOf(1, (videoBitrate + audioBitrate) / 8)
+        val latency = (latencyMs ?: 500).coerceAtLeast(100)
+        val builder = Uri.Builder()
+            .scheme("srt")
+            .authority("$host:$port")
+            .appendQueryParameter("mode", "caller")
+            .appendQueryParameter("transtype", "live")
+            .appendQueryParameter("latency", latency.toString())
+            .appendQueryParameter("peerlatency", latency.toString())
+            .appendQueryParameter("rcvlatency", latency.toString())
+            .appendQueryParameter("tlpktdrop", "1")
+            .appendQueryParameter("maxbw", (totalBytesPerSecond * 3 / 2).toString())
+            .appendQueryParameter("inputbw", totalBytesPerSecond.toString())
+            .appendQueryParameter("oheadbw", "25")
+        if (!streamId.isNullOrEmpty()) builder.appendQueryParameter("streamid", streamId)
+        if (!passphrase.isNullOrEmpty()) builder.appendQueryParameter("passphrase", passphrase)
+        return builder.build().toString()
+    }
 
     var streamer: DualStreamer? = null
         private set
@@ -168,7 +221,12 @@ class BroadcastEngine(private val context: Context) {
         // Configure both encoders with DualStreamer config
         // Encoder #1 (first): Streaming (uses encoder settings resolution and fps)
         val streamAudioCodecConfig = io.github.thibaultbee.streampack.core.streamers.dual.DualStreamerAudioCodecConfig(startBitrate = audioBitrate)
-        val streamVideoCodecConfig = io.github.thibaultbee.streampack.core.streamers.dual.DualStreamerVideoCodecConfig(mimeType = mimeType, startBitrate = videoBitrate, resolution = Size(width, height))
+        val streamVideoCodecConfig = cbrVideoConfig(
+            mimeType = mimeType,
+            bitrate = videoBitrate,
+            resolution = Size(streamWidth, streamHeight),
+            fps = fps
+        )
 
         if (recordingEnabled) {
             // Encoder #2 (second): Recording (configurable from RecordingSettings)
@@ -181,17 +239,27 @@ class BroadcastEngine(private val context: Context) {
             android.util.Log.d("[BroadcastEngine]", "Recording encoder config: ${recordingWidth}x${recordingHeight}@${recordingFps}fps, bitrate=$recordingBitrateBps")
 
             val recordingAudioCodecConfig = io.github.thibaultbee.streampack.core.streamers.dual.DualStreamerAudioCodecConfig(startBitrate = audioBitrate)
-            val recordingVideoCodecConfig = io.github.thibaultbee.streampack.core.streamers.dual.DualStreamerVideoCodecConfig(mimeType = recordingCodec, startBitrate = recordingBitrateBps, resolution = Size(recordingWidth, recordingHeight))
+            val recordingVideoCodecConfig = cbrVideoConfig(
+                mimeType = recordingCodec,
+                bitrate = recordingBitrateBps,
+                resolution = Size(recordingWidth, recordingHeight),
+                fps = recordingFps
+            )
 
-            // Set independent configs for both encoders using factory functions
-            val dualAudioConfig = io.github.thibaultbee.streampack.core.streamers.dual.DualStreamerAudioConfig(streamAudioCodecConfig, recordingAudioCodecConfig)
-            val dualVideoConfig = io.github.thibaultbee.streampack.core.streamers.dual.DualStreamerVideoConfig(recordingFps, streamVideoCodecConfig, recordingVideoCodecConfig)
-            current.setConfig(dualAudioConfig, dualVideoConfig)
+            // Configure each output explicitly so CBR customization is retained.
+            val dualAudioConfig = io.github.thibaultbee.streampack.core.streamers.dual.DualStreamerAudioConfig(
+                streamAudioCodecConfig,
+                recordingAudioCodecConfig
+            )
+            current.setAudioConfig(dualAudioConfig)
+            current.first.setVideoCodecConfig(streamVideoCodecConfig)
+            current.second.setVideoCodecConfig(recordingVideoCodecConfig)
         } else {
-            // Only streaming encoder, but still use DualStreamer for consistency
+            // Only streaming encoder, but still use DualStreamer for consistency.
             val dualAudioConfig = io.github.thibaultbee.streampack.core.streamers.dual.DualStreamerAudioConfig(streamAudioCodecConfig)
-            val dualVideoConfig = io.github.thibaultbee.streampack.core.streamers.dual.DualStreamerVideoConfig(30, streamVideoCodecConfig)
-            current.setConfig(dualAudioConfig, dualVideoConfig)
+            current.setAudioConfig(dualAudioConfig)
+            current.first.setVideoCodecConfig(streamVideoCodecConfig)
+            current.second.setVideoCodecConfig(streamVideoCodecConfig)
         }
 
         android.util.Log.d("[BroadcastEngine]", "Stream encoder config: ${width}x${height}@${fps}fps ${videoBitrate / 1_000_000}Mbps")
@@ -259,12 +327,18 @@ class BroadcastEngine(private val context: Context) {
                     startWebRtcStream(url)
                 }
                 else -> {
+                    val streamVideoBitrate = (args["videoBitrateBps"] as Number?)?.toInt() ?: 3_000_000
+                    val streamAudioBitrate = (args["audioBitrateBps"] as Number?)?.toInt() ?: 128_000
                     val descriptor = SrtMediaDescriptor(
-                        host = requireNotNull(args["host"] as String?) { "host required" },
-                        port = (args["port"] as Number? ?: 9000).toInt(),
-                        streamId = (args["streamId"] as String?)?.ifEmpty { null },
-                        passPhrase = (args["passphrase"] as String?)?.ifEmpty { null },
-                        latency = (args["latencyMs"] as Number?)?.toInt()
+                        buildSrtUri(
+                            host = requireNotNull(args["host"] as String?) { "host required" },
+                            port = (args["port"] as Number? ?: 9000).toInt(),
+                            streamId = (args["streamId"] as String?)?.ifEmpty { null },
+                            passphrase = (args["passphrase"] as String?)?.ifEmpty { null },
+                            latencyMs = (args["latencyMs"] as Number?)?.toInt(),
+                            videoBitrate = streamVideoBitrate,
+                            audioBitrate = streamAudioBitrate
+                        )
                     )
                     current.first.startStream(descriptor)
                 }

@@ -114,6 +114,11 @@ final class BroadcastEngine {
         var videoSettings = VideoCodecSettings()
         videoSettings.videoSize = CGSize(width: width, height: height)
         videoSettings.bitRate = videoBitrate
+        if #available(iOS 16.0, tvOS 16.0, macOS 13.0, *) {
+            videoSettings.bitRateMode = .constant
+        }
+        videoSettings.expectedFrameRate = fps
+        videoSettings.isLowLatencyRateControlEnabled = true
         // HEVC not available in this HaishinKit build; defaults to H.264
         pendingVideoSettings = videoSettings
 
@@ -198,18 +203,24 @@ final class BroadcastEngine {
         components.port = port
         var query: [URLQueryItem] = []
         // SRT live mode settings for low latency
+        let audioBitrate = (args["audioBitrateBps"] as? NSNumber)?.intValue ?? 128_000
+        let totalBytesPerSecond = max(1, (((args["videoBitrateBps"] as? NSNumber)?.intValue ?? 3_000_000) + audioBitrate) / 8)
+        let latencyMs = max(100, (args["latencyMs"] as? NSNumber)?.intValue ?? 500)
         query.append(URLQueryItem(name: "transtype", value: "live"))
-        query.append(URLQueryItem(name: "maxbw", value: "0"))
-        query.append(URLQueryItem(name: "inputbw", value: String((args["videoBitrateBps"] as? NSNumber)?.intValue ?? 3_000_000)))
+        query.append(URLQueryItem(name: "mode", value: "caller"))
+        query.append(URLQueryItem(name: "latency", value: String(latencyMs)))
+        query.append(URLQueryItem(name: "peerlatency", value: String(latencyMs)))
+        query.append(URLQueryItem(name: "rcvlatency", value: String(latencyMs)))
+        query.append(URLQueryItem(name: "tlpktdrop", value: "1"))
+        query.append(URLQueryItem(name: "retransmitalgo", value: "1"))
+        query.append(URLQueryItem(name: "maxbw", value: String(totalBytesPerSecond * 3 / 2)))
+        query.append(URLQueryItem(name: "inputbw", value: String(totalBytesPerSecond)))
+        query.append(URLQueryItem(name: "oheadbw", value: "25"))
         if let streamId = args["streamId"] as? String, !streamId.isEmpty {
             query.append(URLQueryItem(name: "streamid", value: streamId))
         }
         if let passphrase = args["passphrase"] as? String, !passphrase.isEmpty {
             query.append(URLQueryItem(name: "passphrase", value: passphrase))
-        }
-        if let latency = (args["latencyMs"] as? NSNumber)?.intValue, latency > 0 {
-            // SRTO_LATENCY is in milliseconds (same value Android uses).
-            query.append(URLQueryItem(name: "latency", value: String(latency)))
         }
         if !query.isEmpty {
             components.queryItems = query

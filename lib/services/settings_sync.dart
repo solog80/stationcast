@@ -13,7 +13,8 @@ import 'broadcast_config_bff.dart';
 String? get _uid => FirebaseAuth.instance.currentUser?.uid;
 
 /// Raw `tv` object for the signed-in user (null when signed out/not set).
-Future<Map<String, dynamic>?> fetchTvConfig() => BroadcastConfigBff().fetchTv();
+Future<Map<String, dynamic>?> fetchTvConfig() =>
+    BroadcastConfigBff.shared.fetchTv();
 
 /// Saves the full TV config (+ destinations) for the signed-in user.
 Future<void> saveConfigToCloud(
@@ -41,7 +42,7 @@ Future<void> saveConfigToCloud(
     if (destinations != null) {
       tv['destinations'] = destinations.map((d) => d.toJson()).toList();
     }
-    await BroadcastConfigBff().saveTv(tv);
+    await BroadcastConfigBff.shared.saveTv(tv);
     log('[SettingsSync] saved tv config to mesh');
   } catch (e) {
     log('[SettingsSync] save error: $e');
@@ -52,7 +53,7 @@ Future<void> saveConfigToCloud(
 ReturnFeedConfig returnFeedConfigFromTv(Map<String, dynamic> tv) =>
     ReturnFeedConfig(
       url: tv['url'] as String? ?? 'srt://salttelevision.com:8011',
-      latencyMs: (tv['latencyMs'] as num?)?.toInt() ?? 1000,
+      latencyMs: (tv['latencyMs'] as num?)?.toInt() ?? 500,
       backend: ReturnFeedBackend.values.firstWhere(
         (b) => b.name == tv['backend'],
         orElse: () => ReturnFeedBackend.auto,
@@ -70,7 +71,7 @@ ReturnFeedConfig returnFeedConfigFromTv(Map<String, dynamic> tv) =>
       talkbackPassphrase: tv['talkbackPassphrase'] as String? ?? '',
       broadcasterId: tv['broadcasterId'] as String? ?? '',
       broadcasterName: tv['broadcasterName'] as String? ?? '',
-      maxHeight: (tv['maxHeight'] as num?)?.toInt() ?? 0,
+      maxHeight: (tv['maxHeight'] as num?)?.toInt() ?? 480,
       lockedSections: _lockedSections(tv['locks']),
     );
 

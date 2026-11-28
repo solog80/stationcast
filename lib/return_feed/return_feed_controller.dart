@@ -45,6 +45,7 @@ class ReturnFeedController extends Notifier<ReturnFeedUiState> {
   StreamSubscription<ReturnFeedState>? _stateSub;
   Timer? _autoFallbackTimer;
   bool _triedFallback = false;
+  Future<void>? _showInFlight;
 
   ReturnFeedPlayer? get player => _player;
 
@@ -58,7 +59,19 @@ class ReturnFeedController extends Notifier<ReturnFeedUiState> {
     return const ReturnFeedUiState();
   }
 
-  Future<void> show() async {
+  Future<void> show() {
+    if (state.visible && _player != null) return Future.value();
+    final inflight = _showInFlight;
+    if (inflight != null) return inflight;
+    late final Future<void> future;
+    future = _show().whenComplete(() {
+      if (identical(_showInFlight, future)) _showInFlight = null;
+    });
+    _showInFlight = future;
+    return future;
+  }
+
+  Future<void> _show() async {
     log('[ReturnFeedController] show() called');
     final config = await ref.read(returnFeedConfigProvider.future);
     if (config.url.isEmpty) {
@@ -70,6 +83,13 @@ class ReturnFeedController extends Notifier<ReturnFeedUiState> {
     state = state.copyWith(visible: true, muted: config.startMuted);
     final backend = _resolveBackendForPlatform(config.backend);
     await _startWith(backend, config);
+  }
+
+  /// Used by talkback so the return-feed audio and video share one SRT
+  /// connection instead of opening a second player to the same URL.
+  Future<void> setMuted(bool muted) async {
+    await _player?.setMuted(muted);
+    state = state.copyWith(muted: muted);
   }
 
   Future<void> hide() async {

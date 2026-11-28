@@ -14,10 +14,18 @@ class BroadcastConfigBff {
     : _baseUrl = baseUrl ?? 'https://edge.solofx.net',
       _client = client ?? http.Client();
 
+  /// Shared client for config reads so Presets, Encoder, ReturnFeed and
+  /// Recording all await the same initial HTTP request.
+  static final BroadcastConfigBff shared = BroadcastConfigBff();
+
   final String _baseUrl;
   final http.Client _client;
 
   static const _endpoint = '/api/v1/bff/broadcast/config';
+
+  Map<String, dynamic>? _cachedConfig;
+  String? _cachedUid;
+  Future<Map<String, dynamic>?>? _configInFlight;
 
   Future<Map<String, String>?> _authHeaders() async {
     final user = FirebaseAuth.instance.currentUser;
@@ -32,8 +40,38 @@ class BroadcastConfigBff {
     }
   }
 
-  /// Fetches `{tv, radio}` for the signed-in device.
-  Future<Map<String, dynamic>?> fetchConfig() async {
+  /// Fetches `{tv, radio}` for the signed-in device. Concurrent callers share
+  /// one request; successful results are cached for the app session.
+  Future<Map<String, dynamic>?> fetchConfig({bool force = false}) {
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    if (uid == null) return Future.value(null);
+    if (_cachedUid != uid) {
+      _cachedUid = uid;
+      _cachedConfig = null;
+      _configInFlight = null;
+    }
+    if (!force && _cachedConfig != null) {
+      return Future.value(_cachedConfig);
+    }
+    if (!force && _configInFlight != null) return _configInFlight!;
+
+    late final Future<Map<String, dynamic>?> future;
+    future = _fetchConfigRemote()
+        .then((data) {
+          if (data != null) {
+            _cachedConfig = data;
+            _cachedUid = uid;
+          }
+          return data;
+        })
+        .whenComplete(() {
+          if (identical(_configInFlight, future)) _configInFlight = null;
+        });
+    _configInFlight = future;
+    return future;
+  }
+
+  Future<Map<String, dynamic>?> _fetchConfigRemote() async {
     final headers = await _authHeaders();
     if (headers == null) return null;
     try {
@@ -106,6 +144,9 @@ class BroadcastConfigBff {
         return false;
       }
       log('[BffConfig] saved ${patch.keys.join(',')} remotely');
+      // A write can change tv/radio; drop the boot cache so a later reader
+      // gets the authoritative row. Realtime handles most live updates.
+      _cachedConfig = null;
       return true;
     } catch (e) {
       log('[BffConfig] save error: $e');

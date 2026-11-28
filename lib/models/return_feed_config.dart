@@ -6,13 +6,13 @@ enum SrtSenderMode { caller, listener, rendezvous }
 class ReturnFeedConfig {
   const ReturnFeedConfig({
     this.url = 'srt://salttelevision.com:8011',
-    this.latencyMs = 1000,
+    this.latencyMs = 500,
     this.backend = ReturnFeedBackend.auto,
     this.autoplayOnLive = true,
     this.startMuted = true,
     this.srtPassphrase = 'ffeMUNNYO11',
     this.srtSenderMode = SrtSenderMode.caller,
-    this.maxHeight = 0,
+    this.maxHeight = 480,
     this.talkbackEnabled = false,
     this.talkbackUrl = '',
     this.talkbackLatencyMs = 500,
@@ -103,7 +103,7 @@ class ReturnFeedConfig {
   static ReturnFeedConfig fromJson(Map<String, Object?> json) =>
       ReturnFeedConfig(
         url: json['url'] as String? ?? 'srt://salttelevision.com:8011',
-        latencyMs: (json['latencyMs'] as num?)?.toInt() ?? 1000,
+        latencyMs: (json['latencyMs'] as num?)?.toInt() ?? 500,
         backend: ReturnFeedBackend.values.firstWhere(
           (b) => b.name == json['backend'],
           orElse: () => ReturnFeedBackend.auto,
@@ -115,7 +115,7 @@ class ReturnFeedConfig {
           (m) => m.name == json['srtSenderMode'],
           orElse: () => SrtSenderMode.caller,
         ),
-        maxHeight: (json['maxHeight'] as num?)?.toInt() ?? 0,
+        maxHeight: (json['maxHeight'] as num?)?.toInt() ?? 480,
         talkbackEnabled: json['talkbackEnabled'] as bool? ?? false,
         talkbackUrl: json['talkbackUrl'] as String? ?? '',
         talkbackLatencyMs: (json['talkbackLatencyMs'] as num?)?.toInt() ?? 500,

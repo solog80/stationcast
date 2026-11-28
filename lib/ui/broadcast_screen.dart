@@ -47,7 +47,6 @@ class _BroadcastScreenState extends ConsumerState<BroadcastScreen>
   bool _oledDimmed = false;
   Timer? _chromeTimer;
   Timer? _statusTimer;
-  Timer? _snapshotTimer;
   Timer? _inactivityTimer;
 
   @override
@@ -62,7 +61,6 @@ class _BroadcastScreenState extends ConsumerState<BroadcastScreen>
     WidgetsBinding.instance.removeObserver(this);
     _chromeTimer?.cancel();
     _statusTimer?.cancel();
-    _snapshotTimer?.cancel();
     _inactivityTimer?.cancel();
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     super.dispose();
@@ -71,7 +69,6 @@ class _BroadcastScreenState extends ConsumerState<BroadcastScreen>
   Future<void> _handleSwitchToRadio() async {
     _chromeTimer?.cancel();
     _statusTimer?.cancel();
-    _snapshotTimer?.cancel();
     _inactivityTimer?.cancel();
     try {
       await ref.read(returnFeedControllerProvider.notifier).hide();
@@ -157,11 +154,6 @@ class _BroadcastScreenState extends ConsumerState<BroadcastScreen>
     _statusTimer = Timer.periodic(
       const Duration(seconds: 10),
       (_) => _reportStatus(true, preset),
-    );
-    _snapshotTimer?.cancel();
-    _snapshotTimer = Timer.periodic(
-      const Duration(seconds: 30),
-      (_) => _takeSnapshot(),
     );
     final feedConfig = await ref.read(returnFeedConfigProvider.future);
     if (feedConfig.autoplayOnLive && feedConfig.url.isNotEmpty) {
@@ -249,19 +241,6 @@ class _BroadcastScreenState extends ConsumerState<BroadcastScreen>
     ).push(MaterialPageRoute<void>(builder: (_) => const SettingsScreen()));
   }
 
-  Future<void> _takeSnapshot() async {
-    final config = ref.read(returnFeedConfigProvider).valueOrNull;
-    if (config == null) return;
-    try {
-      final bytes = await ref.read(broadcastPluginProvider).takeSnapshot();
-      if (bytes != null && mounted) {
-        await ref
-            .read(broadcastReporterProvider)
-            .uploadSnapshot(config.broadcasterId, bytes);
-      }
-    } catch (_) {}
-  }
-
   Future<void> _reportStatus(bool isLive, [DestinationPreset? preset]) async {
     final config = ref.read(returnFeedConfigProvider).valueOrNull;
     if (config == null) return;
@@ -314,8 +293,6 @@ class _BroadcastScreenState extends ConsumerState<BroadcastScreen>
     if (!wasLive && _statusTimer != null) {
       _statusTimer?.cancel();
       _statusTimer = null;
-      _snapshotTimer?.cancel();
-      _snapshotTimer = null;
       _reportStatus(false);
     }
 

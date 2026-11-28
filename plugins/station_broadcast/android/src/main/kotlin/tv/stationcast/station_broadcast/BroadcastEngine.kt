@@ -332,14 +332,12 @@ class BroadcastEngine(private val context: Context) {
                 else -> {
                     val streamVideoBitrate = (args["videoBitrateBps"] as Number?)?.toInt() ?: 3_000_000
                     val streamAudioBitrate = (args["audioBitrateBps"] as Number?)?.toInt() ?: 128_000
-                    val descriptor = buildSrtDescriptor(
+                    val descriptor = SrtMediaDescriptor(
                         host = requireNotNull(args["host"] as String?) { "host required" },
                         port = (args["port"] as Number? ?: 9000).toInt(),
                         streamId = (args["streamId"] as String?)?.ifEmpty { null },
-                        passphrase = (args["passphrase"] as String?)?.ifEmpty { null },
-                        latencyMs = (args["latencyMs"] as Number?)?.toInt(),
-                        videoBitrate = streamVideoBitrate,
-                        audioBitrate = streamAudioBitrate
+                        passPhrase = (args["passphrase"] as String?)?.ifEmpty { null },
+                        latency = (args["latencyMs"] as Number?)?.toInt()
                     )
                     current.first.startStream(descriptor)
                 }

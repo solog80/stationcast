@@ -5,6 +5,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'services/auth_service.dart';
 import 'services/broadcast_reporter.dart';
+import 'services/broadcast_status_sync.dart';
 import 'theme/control_room_theme.dart';
 import 'ui/home_screen.dart';
 import 'ui/login_screen.dart';
@@ -29,6 +30,7 @@ class _StationCastAppState extends ConsumerState<StationCastApp> {
     _checkOnboarding();
     final auth = ref.read(authServiceProvider);
     ref.read(broadcastReporterProvider).ensureInit();
+    ref.read(broadcastStatusSyncProvider);
     auth.authStateChanges.listen((user) {
       if (mounted) setState(() => _user = user);
     });

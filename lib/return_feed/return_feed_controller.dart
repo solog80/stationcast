@@ -5,9 +5,11 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../broadcast/providers.dart';
 import '../models/return_feed_config.dart';
+import '../services/broadcast_config_bff.dart';
 import '../utils/log.dart';
 import 'return_feed_player.dart';
 import 'srt_platform_return_feed_player.dart';
+import 'whep_return_feed_player.dart';
 
 class ReturnFeedUiState {
   const ReturnFeedUiState({
@@ -46,6 +48,13 @@ class ReturnFeedController extends Notifier<ReturnFeedUiState> {
   Timer? _autoFallbackTimer;
   bool _triedFallback = false;
   Future<void>? _showInFlight;
+  Timer? _availabilityTimer;
+  Future<void>? _availabilityCheck;
+  bool _startingWhep = false;
+  bool _needsSignalReset = false;
+  bool? _lastSignalReady;
+  ReturnFeedConfig? _activeConfig;
+  ReturnFeedBackend? _activeBackend;
 
   ReturnFeedPlayer? get player => _player;
 
@@ -54,13 +63,16 @@ class ReturnFeedController extends Notifier<ReturnFeedUiState> {
     ref.onDispose(() {
       _stateSub?.cancel();
       _autoFallbackTimer?.cancel();
+      _availabilityTimer?.cancel();
       _player?.dispose();
     });
     return const ReturnFeedUiState();
   }
 
   Future<void> show() {
-    if (state.visible && _player != null) return Future.value();
+    if (state.visible && (_player != null || _availabilityTimer != null)) {
+      return Future.value();
+    }
     final inflight = _showInFlight;
     if (inflight != null) return inflight;
     late final Future<void> future;
@@ -80,9 +92,26 @@ class ReturnFeedController extends Notifier<ReturnFeedUiState> {
       return;
     }
     _triedFallback = false;
+    _availabilityTimer?.cancel();
+    _availabilityTimer = null;
+    _activeConfig = null;
+    _activeBackend = null;
     state = state.copyWith(visible: true, muted: config.startMuted);
-    final backend = _resolveBackendForPlatform(config.backend);
-    await _startWith(backend, config);
+    final backend = _resolveBackendForPlatform(config.backend, config.url);
+    if (_usesWhepSignal(config, backend)) {
+      _startSignalMonitor(config, backend);
+      return;
+    }
+    try {
+      await _startWith(backend, config);
+    } catch (e) {
+      log('[ReturnFeedController] player start failed: $e');
+      state = state.copyWith(
+        visible: true,
+        playback: ReturnFeedState.error,
+        activeBackend: backend,
+      );
+    }
   }
 
   /// Used by talkback so the return-feed audio and video share one SRT
@@ -93,6 +122,12 @@ class ReturnFeedController extends Notifier<ReturnFeedUiState> {
   }
 
   Future<void> hide() async {
+    _availabilityTimer?.cancel();
+    _availabilityTimer = null;
+    _activeConfig = null;
+    _activeBackend = null;
+    _needsSignalReset = false;
+    _lastSignalReady = null;
     state = state.copyWith(visible: false, playback: ReturnFeedState.idle);
     await _teardownPlayer();
   }
@@ -110,10 +145,11 @@ class ReturnFeedController extends Notifier<ReturnFeedUiState> {
     log('[ReturnFeedController] _startWith() called with backend: $backend');
     await _teardownPlayer();
     final player = switch (backend) {
-      ReturnFeedBackend.srtPlatform => SrtPlatformReturnFeedPlayer(),
+      ReturnFeedBackend.whep => WhepReturnFeedPlayer(),
       _ => SrtPlatformReturnFeedPlayer(),
     };
     _player = player;
+    _startingWhep = backend == ReturnFeedBackend.whep;
     state = state.copyWith(
       activeBackend: backend,
       playback: ReturnFeedState.buffering,
@@ -139,6 +175,11 @@ class ReturnFeedController extends Notifier<ReturnFeedUiState> {
           '[ReturnFeedController] playback started, canceling fallback timer',
         );
         _autoFallbackTimer?.cancel();
+          }
+      if (playback == ReturnFeedState.error &&
+          backend == ReturnFeedBackend.whep &&
+          state.visible) {
+        _onWhepPlayerError(config);
       }
     });
 
@@ -173,14 +214,119 @@ class ReturnFeedController extends Notifier<ReturnFeedUiState> {
       });
     }
 
-    await player.open(
-      config.url,
-      latencyMs: config.latencyMs,
-      muted: state.muted,
-      srtPassphrase: config.srtPassphrase,
-      srtSenderMode: config.srtSenderMode,
-      maxHeight: config.maxHeight,
+    try {
+      await player.open(
+        config.url,
+        latencyMs: config.latencyMs,
+        muted: state.muted,
+        srtPassphrase: config.srtPassphrase,
+        srtSenderMode: config.srtSenderMode,
+        maxHeight: config.maxHeight,
+      );
+    } finally {
+      _startingWhep = false;
+    }
+  }
+
+  bool _usesWhepSignal(ReturnFeedConfig config, ReturnFeedBackend backend) =>
+      backend == ReturnFeedBackend.whep && config.url.startsWith('http');
+
+  void _startSignalMonitor(
+    ReturnFeedConfig config,
+    ReturnFeedBackend backend,
+  ) {
+    _activeConfig = config;
+    _activeBackend = backend;
+    _needsSignalReset = false;
+    _lastSignalReady = null;
+    state = state.copyWith(
+      visible: true,
+      activeBackend: backend,
+      playback: ReturnFeedState.offline,
     );
+    _checkAvailability();
+    _availabilityTimer = Timer.periodic(
+      const Duration(milliseconds: 750),
+      (_) => _checkAvailability(),
+    );
+  }
+
+  Future<void> _checkAvailability() async {
+    if (_availabilityCheck != null) return;
+    final config = _activeConfig;
+    final backend = _activeBackend;
+    if (config == null || backend == null || !state.visible) return;
+    late final Future<void> future;
+    future = _doCheckAvailability(config, backend).whenComplete(() {
+      if (identical(_availabilityCheck, future)) _availabilityCheck = null;
+    });
+    _availabilityCheck = future;
+    await future;
+  }
+
+  Future<void> _doCheckAvailability(
+    ReturnFeedConfig config,
+    ReturnFeedBackend backend,
+  ) async {
+    final ready = await BroadcastConfigBff.shared.fetchReturnFeedReady(
+      config.url,
+    );
+    if (!state.visible ||
+        _activeConfig?.url != config.url ||
+        _activeBackend != backend) {
+      return;
+    }
+    if (ready == null) {
+      // Never start or reconnect WHEP without a signal.
+      return;
+    }
+    if (ready != _lastSignalReady) {
+      log(
+        '[ReturnFeedController] signal ready=$ready '
+        'needsReset=$_needsSignalReset',
+      );
+      _lastSignalReady = ready;
+    }
+    if (ready) {
+      if (_needsSignalReset) {
+        // We saw a playback failure; wait until the server reports offline
+        // and then online again before starting a new WHEP session.
+        return;
+      }
+      if (_player == null && !_startingWhep) {
+        try {
+          await _startWith(backend, config);
+        } catch (e) {
+          log('[ReturnFeedController] WHEP open failed: $e');
+          _needsSignalReset = true;
+          if (state.visible) {
+            state = state.copyWith(playback: ReturnFeedState.offline);
+            await _teardownPlayer();
+          }
+        }
+      }
+      return;
+    }
+    _needsSignalReset = false;
+    if (_player != null || state.playback != ReturnFeedState.offline) {
+      // Flip the UI state before awaiting disposal so a slow WebRTC/DELETE
+      // teardown cannot leave the last frame on screen.
+      state = state.copyWith(playback: ReturnFeedState.offline);
+      log('[ReturnFeedController] signal offline; stopping player');
+      await _teardownPlayer();
+    }
+  }
+
+  void _onWhepPlayerError(ReturnFeedConfig config) {
+    unawaited(Future<void>.microtask(() async {
+      if (!state.visible || _activeConfig?.url != config.url) return;
+      if (_availabilityTimer == null) return;
+      log('[ReturnFeedController] WHEP error; waiting for availability signal');
+      _needsSignalReset = true;
+      state = state.copyWith(playback: ReturnFeedState.offline);
+      await _teardownPlayer();
+      await _checkAvailability();
+    }));
   }
 
   ReturnFeedBackend _resolveBackend(ReturnFeedBackend configured) =>
@@ -190,7 +336,14 @@ class ReturnFeedController extends Notifier<ReturnFeedUiState> {
 
   /// Resolves backend considering platform constraints.
   /// On mobile, uses the native platform player (ExoPlayer on Android, AVPlayer on iOS).
-  ReturnFeedBackend _resolveBackendForPlatform(ReturnFeedBackend configured) {
+  ReturnFeedBackend _resolveBackendForPlatform(
+    ReturnFeedBackend configured,
+    String url,
+  ) {
+    if (configured == ReturnFeedBackend.whep ||
+        (configured == ReturnFeedBackend.auto && url.startsWith('http'))) {
+      return ReturnFeedBackend.whep;
+    }
     if (Platform.isAndroid || Platform.isIOS) {
       log('[ReturnFeedController] Mobile platform: using SRT platform player');
       return ReturnFeedBackend.srtPlatform;
@@ -200,11 +353,22 @@ class ReturnFeedController extends Notifier<ReturnFeedUiState> {
 
   Future<void> _teardownPlayer() async {
     _autoFallbackTimer?.cancel();
-    await _stateSub?.cancel();
+    final sub = _stateSub;
     _stateSub = null;
     final old = _player;
     _player = null;
-    await old?.dispose();
+    if (sub != null) {
+      try {
+        await sub.cancel();
+      } catch (_) {}
+    }
+    if (old != null) {
+      try {
+        await old.dispose().timeout(const Duration(seconds: 2));
+      } catch (e) {
+        log('[ReturnFeedController] player dispose failed: $e');
+      }
+    }
   }
 }
 

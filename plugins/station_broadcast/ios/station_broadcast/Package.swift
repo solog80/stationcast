@@ -11,7 +11,7 @@ let package = Package(
     ],
     dependencies: [
         .package(name: "FlutterFramework", path: "../FlutterFramework"),
-        .package(url: "https://github.com/HaishinKit/HaishinKit.swift", exact: "2.2.5")
+        .package(url: "https://github.com/HaishinKit/HaishinKit.swift", exact: "2.3.3")
     ],
     targets: [
         .binaryTarget(

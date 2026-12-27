@@ -1,4 +1,6 @@
+import 'dart:async';
 import 'dart:math' as math;
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import '../../theme/control_room_theme.dart';
@@ -65,134 +67,161 @@ class AudioMeterChannelState {
 }
 
 class AudioMeter extends StatefulWidget {
-  const AudioMeter({super.key, required this.levelsDb, this.showLabels = true});
+  const AudioMeter({super.key, required this.levels, this.showLabels = true});
 
-  final List<double> levelsDb;
+  /// Latest [L, R] levels in dBFS. Pushed directly from the stats stream so
+  /// level updates never rebuild the widget tree or schedule vsync frames.
+  final ValueListenable<List<double>> levels;
   final bool showLabels;
 
   @override
   State<AudioMeter> createState() => _AudioMeterState();
 }
 
-class _AudioMeterState extends State<AudioMeter>
-    with SingleTickerProviderStateMixin {
-  late AnimationController _ticker;
-  DateTime _lastTime = DateTime.now();
+class _AudioMeterState extends State<AudioMeter> {
+  static const _frameInterval = Duration(milliseconds: 33); // 30 Hz meter
+  static const _epsilon = 0.01;
 
-  AudioMeterChannelState _leftChannel = const AudioMeterChannelState();
-  AudioMeterChannelState _rightChannel = const AudioMeterChannelState();
+  final _left = ValueNotifier<AudioMeterChannelState>(
+    const AudioMeterChannelState(),
+  );
+  final _right = ValueNotifier<AudioMeterChannelState>(
+    const AudioMeterChannelState(),
+  );
+  Timer? _ticker;
+  DateTime _lastStep = DateTime.now();
+  double _inL = AudioMeterBallistics.floorDb;
+  double _inR = AudioMeterBallistics.floorDb;
 
   @override
   void initState() {
     super.initState();
-    _ticker = AnimationController(
-      vsync: this,
-      duration: const Duration(seconds: 1),
-    )..repeat();
-    _ticker.addListener(_onFrame);
-    _lastTime = DateTime.now();
+    _apply(widget.levels.value);
+    widget.levels.addListener(_onLevels);
+    _ensureTicker();
   }
 
   @override
   void didUpdateWidget(AudioMeter oldWidget) {
     super.didUpdateWidget(oldWidget);
-    _onFrame();
+    if (oldWidget.levels != widget.levels) {
+      oldWidget.levels.removeListener(_onLevels);
+      _apply(widget.levels.value);
+      widget.levels.addListener(_onLevels);
+      _ensureTicker();
+    }
   }
 
-  void _onFrame() {
-    final now = DateTime.now();
-    final dt = now.difference(_lastTime).inMicroseconds / 1000000.0;
-    _lastTime = now;
+  void _apply(List<double> levels) {
+    _inL = levels.isNotEmpty ? levels[0] : AudioMeterBallistics.floorDb;
+    _inR = levels.length > 1 ? levels[1] : _inL;
+  }
 
+  void _onLevels() {
+    final prevL = _inL;
+    final prevR = _inR;
+    _apply(widget.levels.value);
+    if (_inL == prevL && _inR == prevR) return;
+    _ensureTicker();
+  }
+
+  void _ensureTicker() {
+    if (_ticker != null) return;
+    _lastStep = DateTime.now();
+    _ticker = Timer.periodic(_frameInterval, (_) => _step());
+  }
+
+  void _step() {
+    final now = DateTime.now();
+    final dt = now.difference(_lastStep).inMicroseconds / 1000000.0;
+    _lastStep = now;
     if (dt <= 0) return;
 
-    final inL = widget.levelsDb.isNotEmpty
-        ? widget.levelsDb[0]
-        : AudioMeterBallistics.floorDb;
-    final inR = widget.levelsDb.length > 1 ? widget.levelsDb[1] : inL;
+    final prevL = _left.value;
+    final prevR = _right.value;
+    final nextL = prevL.step(_inL, dt);
+    final nextR = prevR.step(_inR, dt);
 
-    final nextL = _leftChannel.step(inL, dt);
-    final nextR = _rightChannel.step(inR, dt);
+    var changed = false;
+    if (nextL.levelDb != prevL.levelDb || nextL.peakDb != prevL.peakDb) {
+      _left.value = nextL;
+      changed = true;
+    }
+    if (nextR.levelDb != prevR.levelDb || nextR.peakDb != prevR.peakDb) {
+      _right.value = nextR;
+      changed = true;
+    }
 
-    if (nextL.levelDb != _leftChannel.levelDb ||
-        nextL.peakDb != _leftChannel.peakDb ||
-        nextR.levelDb != _rightChannel.levelDb ||
-        nextR.peakDb != _rightChannel.peakDb) {
-      setState(() {
-        _leftChannel = nextL;
-        _rightChannel = nextR;
-      });
+    final silent =
+        _inL <= AudioMeterBallistics.floorDb + _epsilon &&
+        _inR <= AudioMeterBallistics.floorDb + _epsilon &&
+        nextL.levelDb <= AudioMeterBallistics.floorDb + _epsilon &&
+        nextL.peakDb <= AudioMeterBallistics.floorDb + _epsilon &&
+        nextR.levelDb <= AudioMeterBallistics.floorDb + _epsilon &&
+        nextR.peakDb <= AudioMeterBallistics.floorDb + _epsilon;
+
+    // Nothing left to decay/animate: idle until new input arrives.
+    if (!changed || silent) {
+      _ticker?.cancel();
+      _ticker = null;
     }
   }
 
   @override
   void dispose() {
-    _ticker.dispose();
+    widget.levels.removeListener(_onLevels);
+    _ticker?.cancel();
+    _left.dispose();
+    _right.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
-      decoration: BoxDecoration(
-        color: ControlRoomColors.surface.withValues(alpha: 0.85),
-        borderRadius: BorderRadius.circular(6),
-        border: Border.all(color: Colors.white10),
-      ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              _MeterBar(
-                channelState: _leftChannel,
-                label: widget.showLabels ? 'L' : null,
-              ),
-              const SizedBox(width: 4),
-              _MeterBar(
-                channelState: _rightChannel,
-                label: widget.showLabels ? 'R' : null,
-              ),
-            ],
-          ),
-        ],
+    return RepaintBoundary(
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+        decoration: BoxDecoration(
+          color: ControlRoomColors.surface.withValues(alpha: 0.85),
+          borderRadius: BorderRadius.circular(6),
+          border: Border.all(color: Colors.white10),
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                _MeterBar(channel: _left, label: widget.showLabels ? 'L' : null),
+                const SizedBox(width: 4),
+                _MeterBar(
+                  channel: _right,
+                  label: widget.showLabels ? 'R' : null,
+                ),
+              ],
+            ),
+          ],
+        ),
       ),
     );
   }
 }
 
 class _MeterBar extends StatelessWidget {
-  const _MeterBar({required this.channelState, this.label});
+  const _MeterBar({required this.channel, this.label});
 
-  final AudioMeterChannelState channelState;
+  final ValueListenable<AudioMeterChannelState> channel;
   final String? label;
 
   @override
   Widget build(BuildContext context) {
-    final levelFrac =
-        ((channelState.levelDb - AudioMeterBallistics.floorDb) /
-                (-AudioMeterBallistics.floorDb))
-            .clamp(0.0, 1.0);
-    final peakFrac =
-        ((channelState.peakDb - AudioMeterBallistics.floorDb) /
-                (-AudioMeterBallistics.floorDb))
-            .clamp(0.0, 1.0);
-
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
         SizedBox(
           width: 9,
           height: 72,
-          child: CustomPaint(
-            painter: BroadcastMeterPainter(
-              levelFraction: levelFrac,
-              peakFraction: peakFrac,
-              peakDb: channelState.peakDb,
-            ),
-          ),
+          child: CustomPaint(painter: BroadcastMeterPainter.live(channel)),
         ),
         if (label != null) ...[
           const SizedBox(height: 3),
@@ -215,17 +244,54 @@ class BroadcastMeterPainter extends CustomPainter {
   final double peakFraction;
   final double peakDb;
   final double borderRadius;
+  final ValueListenable<AudioMeterChannelState>? _channel;
 
   BroadcastMeterPainter({
     required this.levelFraction,
     required this.peakFraction,
     required this.peakDb,
     this.borderRadius = 2.0,
-  });
+    ValueListenable<AudioMeterChannelState>? channel,
+  }) : _channel = channel,
+       super(repaint: channel);
+
+  /// Painter that repaints directly from a live channel state without
+  /// rebuilding any widgets on each level update.
+  BroadcastMeterPainter.live(
+    ValueListenable<AudioMeterChannelState> channel, {
+    this.borderRadius = 2.0,
+  }) : _channel = channel,
+       levelFraction = 0,
+       peakFraction = 0,
+       peakDb = AudioMeterBallistics.floorDb,
+       super(repaint: channel);
+
+  static double _fraction(double db) =>
+      ((db - AudioMeterBallistics.floorDb) /
+              (-AudioMeterBallistics.floorDb))
+          .clamp(0.0, 1.0);
+
+  // Cached paints/shader: the meter repaints up to 30x/s, so avoid recreating
+  // GPU-backed shaders and Paint objects on every frame.
+  Paint? _trackPaint;
+  Paint? _markPaint;
+  Paint? _fillPaint;
+  Size? _fillPaintSize;
+  Paint? _peakPaint;
+  Color? _peakPaintColor;
 
   @override
   void paint(Canvas canvas, Size size) {
-    final trackPaint = Paint()..color = ControlRoomColors.surfaceRaised;
+    final channel = _channel;
+    final levelDb = channel?.value.levelDb;
+    final peakDbValue = channel?.value.peakDb ?? peakDb;
+    final levelFrac = levelDb != null ? _fraction(levelDb) : levelFraction;
+    final peakFrac = channel != null
+        ? _fraction(peakDbValue)
+        : peakFraction;
+
+    final trackPaint =
+        _trackPaint ??= (Paint()..color = ControlRoomColors.surfaceRaised);
     canvas.drawRRect(
       RRect.fromRectAndRadius(
         Offset.zero & size,
@@ -235,9 +301,9 @@ class BroadcastMeterPainter extends CustomPainter {
     );
 
     // Draw reference mark lines at -6 dB, -18 dB, -36 dB
-    final markPaint = Paint()
+    final markPaint = _markPaint ??= (Paint()
       ..color = Colors.white12
-      ..strokeWidth = 1.0;
+      ..strokeWidth = 1.0);
     for (final markDb in [-6.0, -18.0, -36.0]) {
       final markFrac =
           (markDb - AudioMeterBallistics.floorDb) /
@@ -247,50 +313,60 @@ class BroadcastMeterPainter extends CustomPainter {
     }
 
     // Fill level bar
-    final fillH = size.height * levelFraction;
+    final fillH = size.height * levelFrac;
     if (fillH > 0) {
       final rect = Rect.fromLTWH(0, size.height - fillH, size.width, fillH);
-      final gradient = const LinearGradient(
-        begin: Alignment.bottomCenter,
-        end: Alignment.topCenter,
-        colors: [
-          Color(0xFF56EB84), // Green < -18 dB
-          Color(0xFF56EB84),
-          Color(0xFFF5D052), // Yellow -18 to -6 dB
-          Color(0xFFFF5C52), // Red >= -6 dB
-        ],
-        stops: [0.0, 0.70, 0.90, 1.0],
-      ).createShader(Offset.zero & size);
+      if (_fillPaint == null || _fillPaintSize != size) {
+        _fillPaintSize = size;
+        _fillPaint = Paint()
+          ..shader = const LinearGradient(
+            begin: Alignment.bottomCenter,
+            end: Alignment.topCenter,
+            colors: [
+              Color(0xFF56EB84), // Green < -18 dB
+              Color(0xFF56EB84),
+              Color(0xFFF5D052), // Yellow -18 to -6 dB
+              Color(0xFFFF5C52), // Red >= -6 dB
+            ],
+            stops: [0.0, 0.70, 0.90, 1.0],
+          ).createShader(Offset.zero & size);
+      }
 
       canvas.drawRRect(
         RRect.fromRectAndRadius(rect, Radius.circular(borderRadius)),
-        Paint()..shader = gradient,
+        _fillPaint!,
       );
     }
 
     // Draw peak-hold indicator tick line (1.5dp thick)
-    if (peakFraction > 0.01) {
-      final peakY = size.height * (1.0 - peakFraction);
-      final Color peakColor = peakDb >= -6.0
+    if (peakFrac > 0.01) {
+      final peakY = size.height * (1.0 - peakFrac);
+      final Color peakColor = peakDbValue >= -6.0
           ? const Color(0xFFFF5C52)
-          : (peakDb >= -18.0
+          : (peakDbValue >= -18.0
                 ? const Color(0xFFF5D052)
                 : const Color(0xFF56EB84));
 
-      final peakPaint = Paint()
-        ..color = peakColor
-        ..strokeWidth = 1.5;
+      if (_peakPaint == null || _peakPaintColor != peakColor) {
+        _peakPaintColor = peakColor;
+        _peakPaint = Paint()
+          ..color = peakColor
+          ..strokeWidth = 1.5;
+      }
 
       canvas.drawLine(
         Offset(0, peakY.clamp(0.0, size.height - 1.0)),
         Offset(size.width, peakY.clamp(0.0, size.height - 1.0)),
-        peakPaint,
+        _peakPaint!,
       );
     }
   }
 
   @override
   bool shouldRepaint(BroadcastMeterPainter oldDelegate) {
+    if (_channel != null || oldDelegate._channel != null) {
+      return _channel != oldDelegate._channel;
+    }
     return oldDelegate.levelFraction != levelFraction ||
         oldDelegate.peakFraction != peakFraction ||
         oldDelegate.peakDb != peakDb ||

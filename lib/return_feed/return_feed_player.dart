@@ -2,7 +2,7 @@ import 'package:flutter/widgets.dart';
 
 import '../models/return_feed_config.dart';
 
-enum ReturnFeedState { idle, buffering, playing, error }
+enum ReturnFeedState { idle, offline, buffering, playing, error }
 
 /// Playback backend abstraction for the station return feed.
 ///

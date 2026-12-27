@@ -181,6 +181,11 @@ class StationBroadcastPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 engine.initialize(args)
                 result.success(null)
             }
+            "prepareBonding" -> launchCatching(result) {
+                val args = call.arguments as Map<*, *>
+                engine.prepareBonding(args)
+                result.success(null)
+            }
             "startStream" -> launchCatching(result) {
                 val args = call.arguments as Map<*, *>
                 engine.startStream(args)
@@ -298,6 +303,18 @@ class StationBroadcastPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             }
             "camera2ResetFocus" -> launchCatching(result) {
                 engine.camera2ResetFocus()
+                result.success(null)
+            }
+            "updateAudioMeter" -> {
+                engine.updateAudioMeter(
+                    visible = call.argument<Boolean>("visible") ?: false,
+                    leftLevel = (call.argument<Number>("leftLevelFraction") ?: 0).toFloat(),
+                    leftPeak = (call.argument<Number>("leftPeakFraction") ?: 0).toFloat(),
+                    leftPeakDb = (call.argument<Number>("leftPeakDb") ?: -60.0).toFloat(),
+                    rightLevel = (call.argument<Number>("rightLevelFraction") ?: 0).toFloat(),
+                    rightPeak = (call.argument<Number>("rightPeakFraction") ?: 0).toFloat(),
+                    rightPeakDb = (call.argument<Number>("rightPeakDb") ?: -60.0).toFloat(),
+                )
                 result.success(null)
             }
             else -> result.notImplemented()

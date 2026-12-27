@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../return_feed/return_feed_controller.dart';
+import '../../return_feed/return_feed_player.dart';
 import '../../talkback/talkback_controller.dart';
 import '../../theme/control_room_theme.dart';
 
@@ -10,7 +12,13 @@ class TalkbackIndicator extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final talkback = ref.watch(talkbackControllerProvider);
-    final active = talkback.active;
+    final feed = ref.watch(returnFeedControllerProvider);
+    // Return-feed audio and talkback share one WHEP audio track. The indicator
+    // must therefore be off whenever that track is muted or not playing.
+    final active =
+        talkback.active &&
+        feed.playback == ReturnFeedState.playing &&
+        !feed.muted;
 
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
@@ -28,7 +36,7 @@ class TalkbackIndicator extends ConsumerWidget {
           ),
           const SizedBox(width: 4),
           Text(
-            'TALK',
+            active ? 'TALK' : 'TALK OFF',
             style: TextStyle(
               color: active ? ControlRoomColors.amber : Colors.white38,
               fontSize: 11,

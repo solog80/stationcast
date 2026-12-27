@@ -4,6 +4,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 
+import 'android_platform_view.dart';
+
 const String _viewType = 'tv.stationcast/camera_preview';
 
 /// Camera preview rendered by the native streaming engine (StreamPack
@@ -11,15 +13,35 @@ const String _viewType = 'tv.stationcast/camera_preview';
 ///
 /// The native engine owns the camera; this widget only displays its preview
 /// surface. Call [StationBroadcast.initialize] before showing it.
-class NativeCameraPreview extends StatelessWidget {
+class NativeCameraPreview extends StatefulWidget {
   const NativeCameraPreview({super.key});
+
+  @override
+  State<NativeCameraPreview> createState() => _NativeCameraPreviewState();
+}
+
+class _NativeCameraPreviewState extends State<NativeCameraPreview> {
+  bool? _useHcpp;
+
+  @override
+  void initState() {
+    super.initState();
+    if (defaultTargetPlatform == TargetPlatform.android) {
+      androidPlatformViewUsesHcpp().then((supported) {
+        if (mounted) setState(() => _useHcpp = supported);
+      });
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
     switch (defaultTargetPlatform) {
       case TargetPlatform.android:
+        final useHcpp = _useHcpp;
+        if (useHcpp == null) return const ColoredBox(color: Colors.black);
         // Hybrid composition: the preview is a SurfaceView and must sit
-        // correctly under Flutter overlay widgets.
+        // correctly under Flutter overlay widgets. Prefer HCPP on Android
+        // 14+/Vulkan to avoid classic HC's per-frame HWUI redraw cost.
         return PlatformViewLink(
           viewType: _viewType,
           surfaceFactory: (context, controller) => AndroidViewSurface(
@@ -28,13 +50,21 @@ class NativeCameraPreview extends StatelessWidget {
             hitTestBehavior: PlatformViewHitTestBehavior.transparent,
           ),
           onCreatePlatformView: (params) {
-            final controller = PlatformViewsService.initExpensiveAndroidView(
-              id: params.id,
-              viewType: _viewType,
-              layoutDirection: TextDirection.ltr,
-              creationParams: const <String, Object?>{},
-              creationParamsCodec: const StandardMessageCodec(),
-            );
+            final controller = useHcpp
+                ? PlatformViewsService.initHybridAndroidView(
+                    id: params.id,
+                    viewType: _viewType,
+                    layoutDirection: TextDirection.ltr,
+                    creationParams: const <String, Object?>{},
+                    creationParamsCodec: const StandardMessageCodec(),
+                  )
+                : PlatformViewsService.initExpensiveAndroidView(
+                    id: params.id,
+                    viewType: _viewType,
+                    layoutDirection: TextDirection.ltr,
+                    creationParams: const <String, Object?>{},
+                    creationParamsCodec: const StandardMessageCodec(),
+                  );
             controller
               ..addOnPlatformViewCreatedListener(params.onPlatformViewCreated)
               ..create();

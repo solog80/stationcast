@@ -388,6 +388,112 @@ class _PresetEditorScreenState extends State<PresetEditorScreen> {
           validator: (v) => int.tryParse(v ?? '') == null ? 'Invalid' : null,
           onSaved: (v) => _preset = _preset.copyWith(latencyMs: int.parse(v!)),
         ),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('SRTLA bonding'),
+          subtitle: const Text(
+            'Send SRT through bonded Wi-Fi, cellular and Ethernet links',
+          ),
+          value: _preset.bonding,
+          onChanged: (v) =>
+              setState(() => _preset = _preset.copyWith(bonding: v)),
+        ),
+        if (_preset.bonding) ...[
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Adaptive link weights'),
+            subtitle: const Text(
+              'Weight links by delivered throughput, RTT and loss',
+            ),
+            value: _preset.adaptiveWeights,
+            onChanged: (v) =>
+                setState(() => _preset = _preset.copyWith(adaptiveWeights: v)),
+          ),
+          Row(
+            children: [
+              Expanded(
+                child: TextFormField(
+                  initialValue: '${_preset.wifiWeight}',
+                  decoration: const InputDecoration(
+                    labelText: 'Wi-Fi weight',
+                    helperText: '0 disables',
+                  ),
+                  keyboardType: TextInputType.number,
+                  validator: (v) {
+                    final n = int.tryParse(v ?? '');
+                    return n == null || n < 0 || n > 1000 ? '0-1000' : null;
+                  },
+                  onSaved: (v) =>
+                      _preset = _preset.copyWith(wifiWeight: int.parse(v!)),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: TextFormField(
+                  initialValue: '${_preset.cellWeight}',
+                  decoration: const InputDecoration(
+                    labelText: 'Cellular weight',
+                    helperText: '0 disables',
+                  ),
+                  keyboardType: TextInputType.number,
+                  validator: (v) {
+                    final n = int.tryParse(v ?? '');
+                    return n == null || n < 0 || n > 1000 ? '0-1000' : null;
+                  },
+                  onSaved: (v) =>
+                      _preset = _preset.copyWith(cellWeight: int.parse(v!)),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: TextFormField(
+                  initialValue: '${_preset.ethernetWeight}',
+                  decoration: const InputDecoration(
+                    labelText: 'Ethernet weight',
+                    helperText: '0 disables',
+                  ),
+                  keyboardType: TextInputType.number,
+                  validator: (v) {
+                    final n = int.tryParse(v ?? '');
+                    return n == null || n < 0 || n > 1000 ? '0-1000' : null;
+                  },
+                  onSaved: (v) =>
+                      _preset = _preset.copyWith(ethernetWeight: int.parse(v!)),
+                ),
+              ),
+            ],
+          ),
+          if (_preset.adaptiveWeights)
+            TextFormField(
+              initialValue: '${_preset.minWeightPercent}',
+              decoration: const InputDecoration(
+                labelText: 'Minimum link weight (%)',
+                helperText: 'Floor for active links when adaptive (0 = none)',
+              ),
+              keyboardType: TextInputType.number,
+              validator: (v) {
+                final n = int.tryParse(v ?? '');
+                return n == null || n < 0 || n > 100 ? '0-100' : null;
+              },
+              onSaved: (v) =>
+                  _preset = _preset.copyWith(minWeightPercent: int.parse(v!)),
+            ),
+          TextFormField(
+            initialValue: '${_preset.redundancyCopies}',
+            decoration: const InputDecoration(
+              labelText: 'Redundancy copies',
+              helperText:
+                  '1 = normal bonded; 2 = duplicate every packet on two links',
+            ),
+            keyboardType: TextInputType.number,
+            validator: (v) {
+              final n = int.tryParse(v ?? '');
+              return n == null || n < 1 || n > 3 ? '1-3' : null;
+            },
+            onSaved: (v) =>
+                _preset = _preset.copyWith(redundancyCopies: int.parse(v!)),
+          ),
+        ],
       ],
     );
   }
@@ -802,7 +908,8 @@ class _ReturnFeedSection extends ConsumerWidget {
               readOnly: lockReturn,
               decoration: const InputDecoration(
                 labelText: 'Return feed URL',
-                hintText: 'srt://salttelevision.com:8011',
+                hintText:
+                    'https://live.salttvug.com/whep/presenter20_whep/whep',
               ),
               onChanged: (v) => notifier.save(config.copyWith(url: v)),
             ),
@@ -865,7 +972,8 @@ class _ReturnFeedSection extends ConsumerWidget {
               children: [
                 const Text('Return feed resolution'),
                 DropdownButton<int>(
-                  value: const [0, 1080, 720, 480].contains(config.maxHeight)
+                  value:
+                      const [0, 1080, 720, 480, 360].contains(config.maxHeight)
                       ? config.maxHeight
                       : 0,
                   items: const [
@@ -873,6 +981,7 @@ class _ReturnFeedSection extends ConsumerWidget {
                     DropdownMenuItem(value: 1080, child: Text('1080p')),
                     DropdownMenuItem(value: 720, child: Text('720p')),
                     DropdownMenuItem(value: 480, child: Text('480p')),
+                    DropdownMenuItem(value: 360, child: Text('360p')),
                   ],
                   onChanged: lockReturn
                       ? null
@@ -897,6 +1006,10 @@ class _ReturnFeedSection extends ConsumerWidget {
                     DropdownMenuItem(
                       value: ReturnFeedBackend.mediaKit,
                       child: Text('media_kit'),
+                    ),
+                    DropdownMenuItem(
+                      value: ReturnFeedBackend.whep,
+                      child: Text('WHEP / WebRTC'),
                     ),
                   ],
                   onChanged: lockReturn

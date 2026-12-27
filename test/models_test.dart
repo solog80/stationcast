@@ -130,6 +130,35 @@ void main() {
       expect(partial.bitrateBps, 100);
       expect(partial.rttMs, 0);
       expect(partial.audioLevelDb, [-60.0, -60.0]);
+      expect(partial.kind, StreamStatsKind.stats);
+    });
+
+    test('StreamStats parses bonding throughput updates', () {
+      final stats = StreamStats.fromMap(const {
+        'kind': 'network',
+        'bondingActive': true,
+        'bondingWifi': true,
+        'bondingCell': false,
+        'wifiBps': 1000000.0,
+        'cellBps': 500000.0,
+      });
+      expect(stats.kind, StreamStatsKind.network);
+      expect(stats.network.bondingActive, isTrue);
+      expect(stats.network.bondingWifi, isTrue);
+      expect(stats.network.bondingCell, isFalse);
+      expect(stats.network.wifiBps, 1000000.0);
+      expect(stats.network.cellBps, 500000.0);
+    });
+
+    test('StreamStats copies keep network signal data', () {
+      const stats = StreamStats(
+        bitrateBps: 100,
+        network: NetworkSignalState(wifiBps: 4000000, bondingCell: true),
+      );
+      final copied = stats.copyWithAudioLevel([-10.0]);
+      expect(copied.network.wifiBps, 4000000);
+      expect(copied.network.bondingCell, isTrue);
+      expect(copied.audioLevelDb, [-10.0]);
     });
   });
 }

@@ -27,11 +27,11 @@ class BroadcastConfigBff {
   String? _cachedUid;
   Future<Map<String, dynamic>?>? _configInFlight;
 
-  Future<Map<String, String>?> _authHeaders() async {
+  Future<Map<String, String>?> _authHeaders({bool forceRefresh = false}) async {
     final user = FirebaseAuth.instance.currentUser;
     if (user == null) return null;
     try {
-      final token = await user.getIdToken();
+      final token = await user.getIdToken(forceRefresh);
       if (token == null || token.isEmpty) return null;
       return {'Authorization': 'Bearer $token', 'Accept': 'application/json'};
     } catch (e) {
@@ -107,16 +107,28 @@ class BroadcastConfigBff {
 
   /// Mirrors live status into the mesh `broadcast_status` table.
   Future<bool> reportStatus(Map<String, Object?> status) async {
-    final headers = await _authHeaders();
+    var headers = await _authHeaders();
     if (headers == null) return false;
     try {
-      final res = await _client
+      var res = await _client
           .post(
             Uri.parse('$_baseUrl/api/v1/bff/broadcast/status'),
             headers: {...headers, 'Content-Type': 'application/json'},
             body: jsonEncode(status),
           )
           .timeout(const Duration(seconds: 6));
+      if (res.statusCode == 401) {
+        headers = await _authHeaders(forceRefresh: true);
+        if (headers != null) {
+          res = await _client
+              .post(
+                Uri.parse('$_baseUrl/api/v1/bff/broadcast/status'),
+                headers: {...headers, 'Content-Type': 'application/json'},
+                body: jsonEncode(status),
+              )
+              .timeout(const Duration(seconds: 6));
+        }
+      }
       if (res.statusCode != 200) {
         log('[BffConfig] status ${res.statusCode}: ${res.body}');
         return false;
@@ -125,6 +137,39 @@ class BroadcastConfigBff {
     } catch (e) {
       log('[BffConfig] status error: $e');
       return false;
+    }
+  }
+
+  /// Checks the server-side availability signal for a return-feed WHEP URL.
+  /// Returns null when the signal endpoint cannot be reached.
+  Future<bool?> fetchReturnFeedReady(String whepUrl) async {
+    var headers = await _authHeaders();
+    if (headers == null) return null;
+    final uri = Uri.parse('$_baseUrl/api/v1/bff/return-feed/status')
+        .replace(queryParameters: {'url': whepUrl});
+    try {
+      var res = await _client
+          .get(uri, headers: headers)
+          .timeout(const Duration(seconds: 6));
+      if (res.statusCode == 401) {
+        headers = await _authHeaders(forceRefresh: true);
+        if (headers == null) return null;
+        res = await _client
+            .get(uri, headers: headers)
+            .timeout(const Duration(seconds: 6));
+      }
+      if (res.statusCode != 200) {
+        log('[BffConfig] return-feed status ${res.statusCode}: ${res.body}');
+        return null;
+      }
+      final body = jsonDecode(res.body);
+      if (body is Map && body['ready'] is bool) {
+        return body['ready'] as bool;
+      }
+      return null;
+    } catch (e) {
+      log('[BffConfig] return-feed status error: $e');
+      return null;
     }
   }
 

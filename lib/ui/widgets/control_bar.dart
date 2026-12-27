@@ -146,7 +146,8 @@ class _GoLiveButton extends ConsumerWidget {
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
       ),
-      onPressed: state.initialized ? onGoLive : null,
+      // STOP tears down the native streamer; allow GO LIVE to reinitialize it.
+      onPressed: onGoLive,
       child: const Text(
         'GO LIVE',
         style: TextStyle(

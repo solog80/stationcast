@@ -71,7 +71,7 @@ ReturnFeedConfig returnFeedConfigFromTv(Map<String, dynamic> tv) =>
       talkbackPassphrase: tv['talkbackPassphrase'] as String? ?? '',
       broadcasterId: tv['broadcasterId'] as String? ?? '',
       broadcasterName: tv['broadcasterName'] as String? ?? '',
-      maxHeight: (tv['maxHeight'] as num?)?.toInt() ?? 480,
+      maxHeight: (tv['maxHeight'] as num?)?.toInt() ?? 360,
       lockedSections: _lockedSections(tv['locks']),
     );
 

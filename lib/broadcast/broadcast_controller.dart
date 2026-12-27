@@ -86,11 +86,13 @@ class BroadcastUiState {
 /// Orchestrates the native engine: lifecycle, camera controls and
 /// reconnect-with-backoff when the link drops mid-broadcast.
 class BroadcastController extends Notifier<BroadcastUiState> {
-  static const _maxReconnectAttempts = 3;
+  static const _maxReconnectAttempts = 5;
 
   StreamSubscription<BroadcastEvent>? _eventSub;
   bool _wantLive = false;
   bool _stopping = false;
+  bool _goingLive = false;
+  EncoderSettings? _initializedEncoder;
 
   StationBroadcast get _plugin => ref.read(broadcastPluginProvider);
 
@@ -116,6 +118,8 @@ class BroadcastController extends Notifier<BroadcastUiState> {
       recordingCodec: encoder.recording.codec.name,
     );
     await _plugin.setMirrorFrontCamera(encoder.mirrorFrontCamera);
+    _initializedEncoder = encoder;
+    state = state.copyWith(initialized: true);
 
     // Initialize Camera2Manager for preview-time camera settings
     try {
@@ -143,12 +147,21 @@ class BroadcastController extends Notifier<BroadcastUiState> {
       log('[BroadcastController] getCameraResolution failed: $e');
     }
     await WakelockPlus.enable();
-    state = state.copyWith(
-      initialized: true,
-      maxZoom: maxZoom,
-      cameraAspectRatio: aspectRatio,
-    );
+    state = state.copyWith(maxZoom: maxZoom, cameraAspectRatio: aspectRatio);
   }
+
+  bool _encoderConfigChanged(EncoderSettings a, EncoderSettings b) =>
+      a.resolution != b.resolution ||
+      a.fps != b.fps ||
+      a.videoBitrateBps != b.videoBitrateBps ||
+      a.audioBitrateBps != b.audioBitrateBps ||
+      a.codec != b.codec ||
+      a.mirrorFrontCamera != b.mirrorFrontCamera ||
+      a.recording.enabled != b.recording.enabled ||
+      a.recording.resolution != b.recording.resolution ||
+      a.recording.bitrateBps != b.recording.bitrateBps ||
+      a.recording.fps != b.recording.fps ||
+      a.recording.codec != b.recording.codec;
 
   /// Releases camera, encoders, and foreground service when leaving the TV page.
   Future<void> releaseEngine() async {
@@ -170,16 +183,29 @@ class BroadcastController extends Notifier<BroadcastUiState> {
   }
 
   Future<void> goLive(DestinationPreset preset) async {
-    if (_stopping || state.isLive || state.isBusy) return;
+    if (_stopping || _goingLive || state.isLive || state.isBusy) return;
+    _goingLive = true;
     _wantLive = true;
-    final encoder = await ref.read(encoderSettingsProvider.future);
+    // Give immediate UI feedback before waiting on encoder/remote settings.
     state = state.copyWith(
+      connection: BroadcastConnectionState.connecting,
       activePreset: preset,
       clearError: true,
       reconnectAttempt: 0,
-      isRecording: encoder.recording.enabled,
     );
+    final encoder = await ref.read(encoderSettingsProvider.future);
     try {
+      final currentEncoder = _initializedEncoder;
+      if (currentEncoder == null ||
+          _encoderConfigChanged(currentEncoder, encoder)) {
+        await initialize(encoder);
+      }
+      state = state.copyWith(
+        activePreset: preset,
+        clearError: true,
+        reconnectAttempt: 0,
+        isRecording: encoder.recording.enabled,
+      );
       await _plugin.startStreamWithRecording(
         preset.toDestinationConfig(),
         recordingEnabled: encoder.recording.enabled,
@@ -194,7 +220,32 @@ class BroadcastController extends Notifier<BroadcastUiState> {
         // Don't stop recording if stream fails - user can continue recording locally
         isRecording: encoder.recording.enabled,
       );
+    } finally {
+      _goingLive = false;
     }
+  }
+
+  Future<void> remoteGoLive() async {
+    if (_stopping || _goingLive || state.isLive || state.isBusy) return;
+    List<DestinationPreset>? presets = ref.read(presetsProvider).valueOrNull;
+    if (presets == null || presets.isEmpty) {
+      try {
+        presets = await ref.read(presetsProvider.future);
+      } catch (_) {}
+    }
+    final list = presets ?? const <DestinationPreset>[];
+    if (list.isEmpty) {
+      state = state.copyWith(
+        connection: BroadcastConnectionState.failed,
+        errorMessage: 'Remote Go Live: no destination preset configured',
+      );
+      return;
+    }
+    final preset = list.firstWhere(
+      (p) => p.isDefault,
+      orElse: () => list.first,
+    );
+    await goLive(preset);
   }
 
   Future<void> stop() async {
@@ -220,6 +271,18 @@ class BroadcastController extends Notifier<BroadcastUiState> {
         reconnectAttempt: 0,
         isRecording: false,
       );
+      // Prewarm a fresh SRTLA group/links for the next GO LIVE instead of
+      // reusing the just-stopped registration.
+      final preset = state.activePreset;
+      if (preset != null &&
+          preset.protocol == BroadcastProtocol.srt &&
+          preset.bonding) {
+        unawaited(
+          _plugin.prepareBonding(preset.toDestinationConfig()).catchError((e) {
+            log('[BroadcastController] prewarm after stop failed: $e');
+          }),
+        );
+      }
     }
   }
 
@@ -248,6 +311,13 @@ class BroadcastController extends Notifier<BroadcastUiState> {
     final clamped = ratio.clamp(0.5, state.maxZoom);
     await _plugin.setZoom(clamped);
     state = state.copyWith(zoom: clamped);
+    // Keep saved camera zoom in sync so later settings edits don't snap back to 1x.
+    try {
+      final camera = ref.read(cameraSettingsProvider).valueOrNull;
+      if (camera != null && (camera.zoom - clamped).abs() > 0.001) {
+        await ref.read(cameraSettingsProvider.notifier).saveZoomOnly(clamped);
+      }
+    } catch (_) {}
   }
 
   Future<void> toggleMute() async {
@@ -262,39 +332,52 @@ class BroadcastController extends Notifier<BroadcastUiState> {
       _plugin.getAudioDevices();
 
   // Camera2 control methods
-  Future<void> applyCameraSettings(CameraSettings camera) async {
+  Future<void> _applyCameraSetting(
+    String name,
+    Future<void> Function() action,
+  ) async {
     try {
-      log(
-        '[BroadcastController] applyCameraSettings: zoom=${camera.zoom}, EIS=${camera.videoStabilization}',
-      );
-      await _plugin.camera2SetZoom(camera.zoom);
-      // Try batch (iOS), fall back to individual (Android)
-      try {
-        await _plugin.applyAllCameraSettings(
-          whiteBalance: camera.whiteBalance.name,
-          exposure: camera.exposureCompensation,
-          focus: camera.focusMode.name,
-          iso: camera.isoSensitivity,
-          flash: camera.flashMode.name,
-        );
-      } catch (_) {
-        await _plugin.camera2SetFocusMode(camera.focusMode.name);
-        await _plugin.camera2SetExposureCompensation(
-          camera.exposureCompensation,
-        );
-        await _plugin.camera2SetWhiteBalance(camera.whiteBalance.name);
-        await _plugin.camera2SetIsoSensitivity(camera.isoSensitivity);
-        await _plugin.camera2SetFlashMode(camera.flashMode.name);
-      }
-      await _plugin.camera2SetVideoStabilization(camera.videoStabilization);
+      await action();
     } catch (e) {
-      // Camera2 settings are best-effort; don't fail if not available
+      log('[BroadcastController] $name failed: $e');
     }
   }
 
-  Future<void> setCameraZoom(double ratio) async {
-    await _plugin.camera2SetZoom(ratio);
+  Future<void> applyCameraSettings(CameraSettings camera) async {
+    log(
+      '[BroadcastController] applyCameraSettings: zoom=${camera.zoom}, EIS=${camera.videoStabilization}',
+    );
+    await _applyCameraSetting(
+      'zoom',
+      () => _plugin.camera2SetZoom(camera.zoom),
+    );
+    await _applyCameraSetting(
+      'focus',
+      () => _plugin.camera2SetFocusMode(camera.focusMode.name),
+    );
+    await _applyCameraSetting(
+      'exposure',
+      () => _plugin.camera2SetExposureCompensation(camera.exposureCompensation),
+    );
+    await _applyCameraSetting(
+      'whiteBalance',
+      () => _plugin.camera2SetWhiteBalance(camera.whiteBalance.name),
+    );
+    await _applyCameraSetting(
+      'iso',
+      () => _plugin.camera2SetIsoSensitivity(camera.isoSensitivity),
+    );
+    await _applyCameraSetting(
+      'flash',
+      () => _plugin.camera2SetFlashMode(camera.flashMode.name),
+    );
+    await _applyCameraSetting(
+      'stabilization',
+      () => _plugin.camera2SetVideoStabilization(camera.videoStabilization),
+    );
   }
+
+  Future<void> setCameraZoom(double ratio) => setZoom(ratio);
 
   Future<void> setVideoStabilizationOnly(bool enabled) async {
     await _plugin.camera2SetVideoStabilization(enabled);
@@ -327,10 +410,21 @@ class BroadcastController extends Notifier<BroadcastUiState> {
   Future<Map<String, dynamic>> getCameraCapabilities() =>
       _plugin.camera2GetCapabilities();
 
-  Future<void> setFocusPoint(double x, double y) =>
-      _plugin.camera2SetFocusPoint(x, y);
+  Future<void> setFocusPoint(double x, double y) async {
+    try {
+      await _plugin.camera2SetFocusPoint(x, y);
+    } catch (e) {
+      log('[BroadcastController] setFocusPoint failed: $e');
+    }
+  }
 
-  Future<void> resetFocus() => _plugin.camera2ResetFocus();
+  Future<void> resetFocus() async {
+    try {
+      await _plugin.camera2ResetFocus();
+    } catch (e) {
+      log('[BroadcastController] resetFocus failed: $e');
+    }
+  }
 
   void _onEngineEvent(BroadcastEvent event) {
     switch (event.state) {
@@ -407,7 +501,12 @@ class BroadcastController extends Notifier<BroadcastUiState> {
       reconnectAttempt: attempt,
       errorMessage: _getUserFriendlyErrorMessage(reason ?? ''),
     );
-    await Future<void>.delayed(Duration(seconds: 2 * attempt));
+    // go-irl keeps a stale SRT publisher for ~15-20s; allow the retry
+    // sequence to span that cleanup window before giving up.
+    const delays = [3, 6, 9, 12, 15];
+    await Future<void>.delayed(
+      Duration(seconds: delays[(attempt - 1).clamp(0, delays.length - 1)]),
+    );
     if (!_wantLive) return;
     try {
       await _plugin.startStream(preset.toDestinationConfig());

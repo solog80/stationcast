@@ -34,6 +34,11 @@
         <meta-data
             android:name="flutterEmbedding"
             android:value="2" />
+        <!-- Opt in to Flutter's HCPP (Hybrid Composition++) platform view mode
+             on Android 14+/Vulkan; avoids classic HC's per-frame HWUI cost. -->
+        <meta-data
+            android:name="io.flutter.embedding.android.EnableHcpp"
+            android:value="true" />
     </application>
     <!-- Required to query activities that can process text, see:
          https://developer.android.com/training/package-visibility and

@@ -1,4 +1,4 @@
-enum ReturnFeedBackend { auto, mediaKit, vlc, srtPlatform }
+enum ReturnFeedBackend { auto, mediaKit, vlc, srtPlatform, whep }
 
 enum SrtSenderMode { caller, listener, rendezvous }
 
@@ -12,7 +12,7 @@ class ReturnFeedConfig {
     this.startMuted = true,
     this.srtPassphrase = 'ffeMUNNYO11',
     this.srtSenderMode = SrtSenderMode.caller,
-    this.maxHeight = 480,
+    this.maxHeight = 360,
     this.talkbackEnabled = false,
     this.talkbackUrl = '',
     this.talkbackLatencyMs = 500,
@@ -115,7 +115,7 @@ class ReturnFeedConfig {
           (m) => m.name == json['srtSenderMode'],
           orElse: () => SrtSenderMode.caller,
         ),
-        maxHeight: (json['maxHeight'] as num?)?.toInt() ?? 480,
+        maxHeight: (json['maxHeight'] as num?)?.toInt() ?? 360,
         talkbackEnabled: json['talkbackEnabled'] as bool? ?? false,
         talkbackUrl: json['talkbackUrl'] as String? ?? '',
         talkbackLatencyMs: (json['talkbackLatencyMs'] as num?)?.toInt() ?? 500,

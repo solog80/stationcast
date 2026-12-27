@@ -57,6 +57,31 @@ class _InlineReturnFeedState extends ConsumerState<InlineReturnFeed> {
             ),
           ),
         );
+      case ReturnFeedState.offline:
+        return Container(
+          color: Colors.black,
+          child: const Center(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  Icons.sensors_off,
+                  color: ControlRoomColors.amber,
+                  size: 28,
+                ),
+                SizedBox(height: 8),
+                Text(
+                  'NO RETURN FEED',
+                  style: TextStyle(
+                    color: ControlRoomColors.amber,
+                    fontWeight: FontWeight.w700,
+                    fontSize: 13,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
       case ReturnFeedState.error:
         return Container(
           color: Colors.black,

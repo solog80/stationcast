@@ -108,6 +108,8 @@ class _FloatingReturnFeedState extends ConsumerState<FloatingReturnFeed> {
             border: Border.all(
               color: state.playback == ReturnFeedState.error
                   ? ControlRoomColors.tallyRed
+                  : state.playback == ReturnFeedState.offline
+                  ? ControlRoomColors.amber
                   : ControlRoomColors.outline,
               width: 1.5,
             ),
@@ -171,6 +173,17 @@ class _FloatingReturnFeedState extends ConsumerState<FloatingReturnFeed> {
             ),
           ),
         );
+      case ReturnFeedState.offline:
+        return const Center(
+          child: Text(
+            'NO RETURN FEED',
+            style: TextStyle(
+              color: ControlRoomColors.amber,
+              fontWeight: FontWeight.w700,
+              fontSize: 12,
+            ),
+          ),
+        );
       case ReturnFeedState.error:
         return const Center(
           child: Text(
@@ -182,21 +195,31 @@ class _FloatingReturnFeedState extends ConsumerState<FloatingReturnFeed> {
           ),
         );
       case ReturnFeedState.buffering:
+      case ReturnFeedState.playing:
+        // Keep the exact same widget structure (and keyed player child) across
+        // buffering -> playing so Flutter preserves the NativeSrtPlayer state
+        // instead of recreating its platform view / ExoPlayer when the spinner
+        // disappears.
         return Stack(
           fit: StackFit.expand,
           children: [
-            if (player != null) player.buildVideo(context),
-            const Center(
-              child: SizedBox(
-                width: 22,
-                height: 22,
-                child: CircularProgressIndicator(strokeWidth: 2),
+            if (player != null)
+              KeyedSubtree(
+                key: const ValueKey('return-feed-player'),
+                child: player.buildVideo(context),
+              )
+            else
+              const SizedBox.shrink(),
+            if (state.playback == ReturnFeedState.buffering)
+              const Center(
+                child: SizedBox(
+                  width: 22,
+                  height: 22,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                ),
               ),
-            ),
           ],
         );
-      case ReturnFeedState.playing:
-        return player?.buildVideo(context) ?? const SizedBox.shrink();
     }
   }
 

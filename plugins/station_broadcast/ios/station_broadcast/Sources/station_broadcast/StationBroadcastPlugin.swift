@@ -93,6 +93,9 @@ public class StationBroadcastPlugin: NSObject, FlutterPlugin {
                 case "initialize":
                     try await engine.initialize(args: args)
                     result(nil)
+                case "prepareBonding":
+                    await engine.prepareBonding(args: args)
+                    result(nil)
                 case "startStream":
                     try await engine.startStream(args: args)
                     result(nil)
@@ -171,6 +174,14 @@ public class StationBroadcastPlugin: NSObject, FlutterPlugin {
                     result(nil)
                 case "camera2SetFlashMode":
                     if let mode = args["mode"] as? String { engine.setCameraFlashMode(mode) }
+                    result(nil)
+                case "camera2SetFocusPoint":
+                    let x = (args["x"] as? NSNumber)?.doubleValue ?? 0.5
+                    let y = (args["y"] as? NSNumber)?.doubleValue ?? 0.5
+                    engine.setCameraFocusPoint(x: x, y: y)
+                    result(nil)
+                case "camera2ResetFocus":
+                    engine.resetCameraFocus()
                     result(nil)
                 case "talkbackStart":
                     if let url = args["url"] as? String {

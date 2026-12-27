@@ -3,7 +3,7 @@
 #
 # NOTE: The recommended integration is Swift Package Manager
 # (`flutter config --enable-swift-package-manager`), which pins
-# HaishinKit 2.2.5 via ios/station_broadcast/Package.swift.
+# HaishinKit 2.3.3 via ios/station_broadcast/Package.swift.
 # CocoaPods trunk only carries HaishinKit 2.0.x; this podspec exists as a
 # fallback and may lag the SPM path.
 #

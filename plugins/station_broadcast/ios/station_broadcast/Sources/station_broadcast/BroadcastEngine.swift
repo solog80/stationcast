@@ -22,6 +22,12 @@ final class BroadcastEngine {
 
     private var srtConnection: SRTConnection?
     private var srtStream: SRTStream?
+    private var srtReuseKey: String?
+    private var retiredSrtConnections: [SRTConnection] = []
+    private var bondingProxy: SrtlaBondingProxy?
+    private var bondingProxyKey: String?
+    private let bondingPrepareLock = NSLock()
+    private var bondingStoppedAtMs: UInt64 = 0
     #if canImport(RTMPHaishinKit)
     private var rtmpConnection: RTMPConnection?
     private var rtmpStream: RTMPStream?
@@ -35,6 +41,7 @@ final class BroadcastEngine {
     private var isStreamingRequested = false
     private var isMixerRunning = false
     private var mirrorFrontCamera = false
+    private var videoStabilizationEnabled = true
     private var talkback: TalkbackAudioPlayer?
     private var orientationObserver: NSObjectProtocol?
 
@@ -114,11 +121,13 @@ final class BroadcastEngine {
         var videoSettings = VideoCodecSettings()
         videoSettings.videoSize = CGSize(width: width, height: height)
         videoSettings.bitRate = videoBitrate
-        if #available(iOS 16.0, tvOS 16.0, macOS 13.0, *) {
-            videoSettings.bitRateMode = .constant
-        }
+        // Average bitrate + DataRateLimits is the reliable VideoToolbox path for
+        // live streaming. ConstantBitRate combined with low-latency rate control
+        // ignored the configured bitrate and fell back to ~640 kbps.
+        videoSettings.bitRateMode = .average
         videoSettings.expectedFrameRate = fps
-        videoSettings.isLowLatencyRateControlEnabled = true
+        videoSettings.isLowLatencyRateControlEnabled = false
+        print("[BroadcastEngine] Video settings: \(width)x\(height)@\(Int(fps)) \(videoBitrate / 1000)kbps mode=\(videoSettings.bitRateMode) lowLatency=\(videoSettings.isLowLatencyRateControlEnabled)")
         // HEVC not available in this HaishinKit build; defaults to H.264
         pendingVideoSettings = videoSettings
 
@@ -144,9 +153,11 @@ final class BroadcastEngine {
             let camera = bestCamera(position: currentPosition)
             _currentCamera = camera
             let orientation = currentVideoOrientation()
-            try? await mixer.attachVideo(camera, track: 0) { [position = currentPosition, mirrorFrontCamera = self.mirrorFrontCamera, orientation] videoUnit in
+            let stabilization = videoStabilizationEnabled
+            try? await mixer.attachVideo(camera, track: 0) { [position = currentPosition, mirrorFrontCamera = self.mirrorFrontCamera, orientation, stabilization] videoUnit in
                 videoUnit.isVideoMirrored = position == .front && mirrorFrontCamera
                 videoUnit.videoOrientation = orientation
+                videoUnit.preferredVideoStabilizationMode = stabilization ? .standard : .off
             }
             try? await mixer.attachAudio(AVCaptureDevice.default(for: .audio))
             try? await mixer.setFrameRate(fps)
@@ -159,7 +170,7 @@ final class BroadcastEngine {
                 Task { @MainActor [weak self] in
                     guard let self = self else { return }
                     self.latestAudioLevels = levels
-                    self.onStats?(["audioLevelDb": levels])
+                    self.onStats?(["kind": "audio", "audioLevelDb": levels])
                 }
             }
             await mixer.addOutput(audioLevelAnalyzer)
@@ -167,6 +178,96 @@ final class BroadcastEngine {
             setupOrientationObserver()
         } else {
             try? await mixer.setFrameRate(fps)
+        }
+        PerfMonitor.shared.start()
+    }
+
+    private struct BondingSettings {
+        let host: String
+        let port: Int
+        let wifiWeight: Int
+        let cellWeight: Int
+        let ethernetWeight: Int
+        let adaptiveWeights: Bool
+        let minWeightPercent: Int
+        let redundancyCopies: Int
+
+        var key: String {
+            "\(host):\(port):w\(wifiWeight):c\(cellWeight):e\(ethernetWeight):a\(adaptiveWeights):m\(minWeightPercent):r\(redundancyCopies)"
+        }
+    }
+
+    private func bondingSettings(from args: [String: Any?]) -> BondingSettings? {
+        guard let host = args["host"] as? String, !host.isEmpty else { return nil }
+        let port = (args["port"] as? NSNumber)?.intValue ?? 9000
+        let wifi = max(0, min(1000, (args["wifiWeight"] as? NSNumber)?.intValue ?? 100))
+        let cell = max(0, min(1000, (args["cellWeight"] as? NSNumber)?.intValue ?? 100))
+        let eth = max(0, min(1000, (args["ethernetWeight"] as? NSNumber)?.intValue ?? 100))
+        let adaptive = (args["adaptiveWeights"] as? NSNumber)?.boolValue ?? (args["adaptiveWeights"] as? Bool) ?? true
+        let minPct = max(0, min(100, (args["minWeightPercent"] as? NSNumber)?.intValue ?? 10))
+        let redundancy = max(1, min(3, (args["redundancyCopies"] as? NSNumber)?.intValue ?? 1))
+        return BondingSettings(
+            host: host, port: port, wifiWeight: wifi, cellWeight: cell,
+            ethernetWeight: eth, adaptiveWeights: adaptive,
+            minWeightPercent: minPct, redundancyCopies: redundancy)
+    }
+
+    private func ensureBondingProxy(_ settings: BondingSettings) throws -> SrtlaBondingProxy {
+        bondingPrepareLock.lock()
+        defer { bondingPrepareLock.unlock() }
+        if let existing = bondingProxy, bondingProxyKey == settings.key {
+            return existing
+        }
+        bondingProxy?.stop()
+        bondingProxy = nil
+        bondingProxyKey = nil
+        let proxy = SrtlaBondingProxy(
+            remoteHost: settings.host,
+            remotePort: settings.port,
+            wifiWeight: settings.wifiWeight,
+            cellWeight: settings.cellWeight,
+            ethernetWeight: settings.ethernetWeight,
+            adaptiveWeights: settings.adaptiveWeights,
+            minWeightPercent: settings.minWeightPercent,
+            redundancyCopies: settings.redundancyCopies)
+        try proxy.start()
+        bondingProxy = proxy
+        bondingProxyKey = settings.key
+        PerfMonitor.shared.setBondingProxy(proxy)
+        return proxy
+    }
+
+    private func stopBondingProxy() {
+        bondingPrepareLock.lock()
+        defer { bondingPrepareLock.unlock() }
+        if bondingProxy != nil {
+            bondingStoppedAtMs = UInt64(ProcessInfo.processInfo.systemUptime * 1000)
+        }
+        bondingProxy?.stop()
+        bondingProxy = nil
+        bondingProxyKey = nil
+        PerfMonitor.shared.setBondingProxy(nil)
+    }
+
+    private func waitBondingCooldown() async {
+        guard bondingStoppedAtMs > 0 else { return }
+        let now = UInt64(ProcessInfo.processInfo.systemUptime * 1000)
+        let elapsed = now >= bondingStoppedAtMs ? now - bondingStoppedAtMs : 0
+        let cooldown: UInt64 = 2_000
+        if elapsed < cooldown {
+            try? await Task.sleep(nanoseconds: (cooldown - elapsed) * 1_000_000)
+        }
+    }
+
+    /// Starts SRTLA registration during preview so GO LIVE does not wait on REG1/2/3.
+    func prepareBonding(args: [String: Any?]) async {
+        guard let settings = bondingSettings(from: args) else { return }
+        await waitBondingCooldown()
+        do {
+            _ = try ensureBondingProxy(settings)
+            print("[BroadcastEngine] SRTLA prewarm started for \(settings.host):\(settings.port) weights=wifi:\(settings.wifiWeight) cell:\(settings.cellWeight) eth:\(settings.ethernetWeight) adaptive:\(settings.adaptiveWeights) redundancy:\(settings.redundancyCopies)")
+        } catch {
+            print("[BroadcastEngine] SRTLA prewarm failed: \(error.localizedDescription)")
         }
     }
 
@@ -182,20 +283,45 @@ final class BroadcastEngine {
             }
             isStreamingRequested = true
             startStatsPolling()
+            PerfMonitor.shared.streaming = true
             emit("live", nil)
         } catch {
+            PerfMonitor.shared.streaming = false
             emit("failed", error.localizedDescription)
             throw error
         }
     }
 
     private func startSrt(args: [String: Any?]) async throws {
-        guard let host = args["host"] as? String else {
+        guard let rawHost = args["host"] as? String else {
             throw NSError(
                 domain: "station_broadcast", code: 1,
                 userInfo: [NSLocalizedDescriptionKey: "host required"])
         }
-        let port = (args["port"] as? NSNumber)?.intValue ?? 9000
+        var host = rawHost
+        var port = (args["port"] as? NSNumber)?.intValue ?? 9000
+        let bonding = (args["bonding"] as? NSNumber)?.boolValue ?? (args["bonding"] as? Bool) ?? false
+        if bonding {
+            await waitBondingCooldown()
+            guard let settings = bondingSettings(from: args),
+                  let proxy = try? ensureBondingProxy(settings) else {
+                throw NSError(
+                    domain: "station_broadcast", code: 1,
+                    userInfo: [NSLocalizedDescriptionKey: "SRTLA proxy failed to start"])
+            }
+            print("[BroadcastEngine] SRTLA weights: wifi=\(settings.wifiWeight) cell=\(settings.cellWeight) eth=\(settings.ethernetWeight) adaptive=\(settings.adaptiveWeights) min=\(settings.minWeightPercent)% redundancy=\(settings.redundancyCopies)")
+            proxy.resume()
+            do {
+                try await proxy.awaitReady(timeoutMs: 11_000)
+            } catch {
+                stopBondingProxy()
+                throw error
+            }
+            host = "127.0.0.1"
+            port = Int(proxy.localPort)
+        } else {
+            stopBondingProxy()
+        }
 
         var components = URLComponents()
         components.scheme = "srt"
@@ -226,9 +352,27 @@ final class BroadcastEngine {
             components.queryItems = query
         }
 
-        // Reuse one SRTConnection for the engine lifetime. Releasing it
-        // deinitializes libsrt globally, which races the next connection.
-        let connection = srtConnection ?? SRTConnection()
+        if let existingConnection = srtConnection,
+           let existingStream = srtStream,
+           srtReuseKey == components.url?.absoluteString,
+           await existingConnection.connected {
+            await mixer.addOutput(existingStream)
+            print("[BroadcastEngine] Reusing existing SRT connection")
+            return
+        }
+
+        // Use a fresh SRTConnection per start; retain old references so their
+        // deinit (srt_cleanup) cannot race the new session.
+        if let old = srtConnection {
+            await old.close()
+            retiredSrtConnections.append(old)
+        }
+        if let oldStream = srtStream {
+            await oldStream.close()
+        }
+        srtStream = nil
+        srtReuseKey = nil
+        let connection = SRTConnection()
         srtConnection = connection
         let stream = SRTStream(connection: connection)
         if let videoSettings = pendingVideoSettings {
@@ -248,9 +392,15 @@ final class BroadcastEngine {
             try await connection.connect(components.url)
             await stream.publish()
             srtStream = stream
+            srtReuseKey = components.url?.absoluteString
         } catch {
             await mixer.removeOutput(stream)
             await stream.close()
+            // Release the SRT socket so go-irl clears the stale publisher and
+            // the next reconnect attempt is not rejected as an additional publisher.
+            await connection.close()
+            srtStream = nil
+            srtReuseKey = nil
             throw error
         }
     }
@@ -314,6 +464,7 @@ final class BroadcastEngine {
 
     func stopStream() async {
         isStreamingRequested = false
+        PerfMonitor.shared.streaming = false
         statsTimer?.invalidate()
         statsTimer = nil
 
@@ -343,12 +494,12 @@ final class BroadcastEngine {
 
         if let stream = srtStream {
             await mixer.removeOutput(stream)
-            await stream.close()
+            bondingProxy?.pause()
         }
-        // Keep the SRTConnection alive for the next start. Do not nil it here:
-        // its deinit calls srt_cleanup() and can break the next session.
-        await srtConnection?.close()
-        srtStream = nil
+        // Keep the SRTConnection, SRT publish session, and SRTLA group alive
+        // across STOP. A fresh SRT handshake on the same SRTLA group receives
+        // stale ACKs from the previous relay session, and go-irl rejects a
+        // second publisher while the old one is still active.
         #if canImport(RTMPHaishinKit)
         if let stream = rtmpStream {
             await mixer.removeOutput(stream)
@@ -366,9 +517,11 @@ final class BroadcastEngine {
         let camera = bestCamera(position: currentPosition)
         _currentCamera = camera
         let orientation = currentVideoOrientation()
-        try? await mixer.attachVideo(camera, track: 0) { [position = currentPosition, mirrorFrontCamera = self.mirrorFrontCamera, orientation] videoUnit in
+        let stabilization = videoStabilizationEnabled
+        try? await mixer.attachVideo(camera, track: 0) { [position = currentPosition, mirrorFrontCamera = self.mirrorFrontCamera, orientation, stabilization] videoUnit in
             videoUnit.isVideoMirrored = position == .front && mirrorFrontCamera
             videoUnit.videoOrientation = orientation
+            videoUnit.preferredVideoStabilizationMode = stabilization ? .standard : .off
         }
     }
 
@@ -404,9 +557,11 @@ final class BroadcastEngine {
     private func switchToCamera(_ camera: AVCaptureDevice, zoom: CGFloat? = nil) async {
         _currentCamera = camera
         let orientation = currentVideoOrientation()
-        try? await mixer.attachVideo(camera, track: 0) { [position = currentPosition, mirrorFrontCamera = self.mirrorFrontCamera, orientation] videoUnit in
+        let stabilization = videoStabilizationEnabled
+        try? await mixer.attachVideo(camera, track: 0) { [position = currentPosition, mirrorFrontCamera = self.mirrorFrontCamera, orientation, stabilization] videoUnit in
             videoUnit.isVideoMirrored = position == .front && mirrorFrontCamera
             videoUnit.videoOrientation = orientation
+            videoUnit.preferredVideoStabilizationMode = stabilization ? .standard : .off
         }
         // Set zoom after switching
         if let z = zoom {
@@ -529,9 +684,55 @@ final class BroadcastEngine {
     }
 
     func setCameraVideoStabilization(_ enabled: Bool) {
+        videoStabilizationEnabled = enabled
         Task {
             try? await mixer.configuration(video: 0) { unit in
                 unit.preferredVideoStabilizationMode = enabled ? .standard : .off
+            }
+        }
+    }
+
+    func setCameraFocusPoint(x: Double, y: Double) {
+        let nx = min(max(CGFloat(x), 0), 1)
+        let ny = min(max(CGFloat(y), 0), 1)
+        let orientation = currentVideoOrientation()
+        var point: CGPoint
+        switch orientation {
+        case .portrait:
+            point = CGPoint(x: ny, y: 1 - nx)
+        case .portraitUpsideDown:
+            point = CGPoint(x: 1 - ny, y: nx)
+        case .landscapeLeft:
+            point = CGPoint(x: 1 - nx, y: 1 - ny)
+        case .landscapeRight:
+            point = CGPoint(x: nx, y: ny)
+        default:
+            point = CGPoint(x: nx, y: ny)
+        }
+        if currentPosition == .front {
+            point.x = 1 - point.x
+        }
+        configureDevice { device in
+            guard device.isFocusPointOfInterestSupported else { return }
+            if device.isFocusModeSupported(.autoFocus) {
+                device.focusPointOfInterest = point
+                device.focusMode = .autoFocus
+            } else if device.isFocusModeSupported(.continuousAutoFocus) {
+                device.focusPointOfInterest = point
+                device.focusMode = .continuousAutoFocus
+            }
+        }
+    }
+
+    func resetCameraFocus() {
+        configureDevice { device in
+            if device.isFocusPointOfInterestSupported {
+                device.focusPointOfInterest = CGPoint(x: 0.5, y: 0.5)
+            }
+            if device.isFocusModeSupported(.continuousAutoFocus) {
+                device.focusMode = .continuousAutoFocus
+            } else if device.isFocusModeSupported(.autoFocus) {
+                device.focusMode = .autoFocus
             }
         }
     }
@@ -665,6 +866,16 @@ final class BroadcastEngine {
         }
         await talkbackStop()
         await stopStream()
+        if let stream = srtStream {
+            await stream.close()
+        }
+        await srtConnection?.close()
+        srtStream = nil
+        srtConnection = nil
+        srtReuseKey = nil
+        stopBondingProxy()
+        retiredSrtConnections.removeAll()
+        PerfMonitor.shared.stop()
         await mixer.stopRunning()
         try? await mixer.attachVideo(nil, track: 0)
         try? await mixer.attachAudio(nil)
@@ -700,9 +911,11 @@ final class BroadcastEngine {
             Task { @MainActor [weak self] in
                 guard let self = self, let camera = self.currentCamera else { return }
                 let orientation = self.currentVideoOrientation()
-                try? await self.mixer.attachVideo(camera, track: 0) { [position = self.currentPosition, mirrorFrontCamera = self.mirrorFrontCamera, orientation] videoUnit in
+                let stabilization = self.videoStabilizationEnabled
+                try? await self.mixer.attachVideo(camera, track: 0) { [position = self.currentPosition, mirrorFrontCamera = self.mirrorFrontCamera, orientation, stabilization] videoUnit in
                     videoUnit.isVideoMirrored = position == .front && mirrorFrontCamera
                     videoUnit.videoOrientation = orientation
+                    videoUnit.preferredVideoStabilizationMode = stabilization ? .standard : .off
                 }
             }
         }
@@ -746,7 +959,7 @@ final class BroadcastEngine {
                 return
             }
             guard let perf = await connection.performanceData else { return }
-            onStats?([
+            var stats: [String: Any?] = [
                 "bitrateBps": Int(perf.mbpsSendRate * 1_000_000),
                 "rttMs": perf.msRTT,
                 "packetsSent": Int(perf.pktSentTotal),
@@ -754,7 +967,29 @@ final class BroadcastEngine {
                 "packetsRetransmitted": Int(perf.pktRetransTotal),
                 "bandwidthMbps": perf.mbpsSendRate,
                 "audioLevelDb": latestAudioLevels,
-            ])
+                "batteryTemp": 0.0,
+                "thermalStatus": currentThermalStatus(),
+            ]
+            if let telemetry = bondingProxy?.telemetry() {
+                for (k, v) in telemetry { stats[k] = v }
+            } else {
+                stats["bondingActive"] = false
+                stats["bondingWifi"] = false
+                stats["bondingCell"] = false
+                stats["wifiBps"] = 0.0
+                stats["cellBps"] = 0.0
+            }
+            onStats?(stats)
+        }
+    }
+
+    private func currentThermalStatus() -> String {
+        switch ProcessInfo.processInfo.thermalState {
+        case .nominal: return "NONE"
+        case .fair: return "LIGHT"
+        case .serious: return "MODERATE"
+        case .critical: return "CRITICAL"
+        @unknown default: return "UNKNOWN"
         }
     }
 

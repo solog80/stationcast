@@ -3,7 +3,7 @@ import HaishinKit
 
 final class AudioLevelAnalyzer: NSObject, MediaMixerOutput {
     var videoTrackId: UInt8? { nil }
-    var audioTrackId: UInt8? { 0 }
+    var audioTrackId: UInt8? { UInt8.max }
 
     var onLevels: (([Double]) -> Void)?
 
@@ -18,30 +18,56 @@ final class AudioLevelAnalyzer: NSObject, MediaMixerOutput {
         lastSendTime = now
 
         let frameLength = Int(buffer.frameLength)
-        guard frameLength > 0, let channelData = buffer.floatChannelData else { return }
+        guard frameLength > 0 else { return }
+        let startNs = DispatchTime.now().uptimeNanoseconds
 
-        let channelCount = max(1, min(Int(buffer.format.channelCount), 2))
-        let isInterleaved = buffer.format.isInterleaved
-        var levels = [Double](repeating: -60, count: channelCount)
+        let format = buffer.format
+        let channelCount = max(1, min(Int(format.channelCount), 2))
+        let isInterleaved = format.isInterleaved
+        var computed = [Double](repeating: -60, count: channelCount)
 
-        for channel in 0..<channelCount {
-            let samples = channelData[isInterleaved ? 0 : channel]
-            var sum: Double = 0
-            if isInterleaved {
+        if let channelData = buffer.int16ChannelData {
+            for channel in 0..<channelCount {
+                let samples = channelData[isInterleaved ? 0 : channel]
+                var sum: Double = 0
                 for frame in 0..<frameLength {
-                    let value = Double(samples[frame * channelCount + channel])
+                    let raw = isInterleaved
+                        ? samples[frame * channelCount + channel]
+                        : samples[frame]
+                    let value = Double(raw) / 32768.0
                     sum += value * value
                 }
-            } else {
-                for frame in 0..<frameLength {
-                    let value = Double(samples[frame])
-                    sum += value * value
-                }
+                let rms = sqrt(sum / Double(frameLength))
+                let db = 20 * log10(max(rms, 0.000001))
+                computed[channel] = min(0, max(-60, db))
             }
+        } else if let channelData = buffer.floatChannelData {
+            for channel in 0..<channelCount {
+                let samples = channelData[isInterleaved ? 0 : channel]
+                var sum: Double = 0
+                for frame in 0..<frameLength {
+                    let raw = isInterleaved
+                        ? samples[frame * channelCount + channel]
+                        : samples[frame]
+                    let value = Double(raw)
+                    sum += value * value
+                }
+                let rms = sqrt(sum / Double(frameLength))
+                let db = 20 * log10(max(rms, 0.000001))
+                computed[channel] = min(0, max(-60, db))
+            }
+        } else {
+            return
+        }
 
-            let rms = sqrt(sum / Double(frameLength))
-            let db = 20 * log10(max(rms, 0.000001))
-            levels[channel] = min(0, max(-60, db))
+        PerfMonitor.shared.recordAudioTick(
+            durationNanos: DispatchTime.now().uptimeNanoseconds - startNs)
+
+        let levels: [Double]
+        if computed.count == 1 {
+            levels = [computed[0], computed[0]]
+        } else {
+            levels = computed
         }
 
         DispatchQueue.main.async { [weak self] in

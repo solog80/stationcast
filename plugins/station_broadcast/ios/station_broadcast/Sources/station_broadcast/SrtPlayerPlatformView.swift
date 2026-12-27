@@ -4,8 +4,19 @@ import HaishinKit
 import SRTHaishinKit
 import UIKit
 
+final class SrtPlayerContainerView: UIView {
+    weak var content: UIView?
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if let content, content.frame != bounds {
+            content.frame = bounds
+        }
+    }
+}
+
 final class SrtPlayerPlatformView: NSObject, FlutterPlatformView {
-    private let container: UIView
+    private let container: SrtPlayerContainerView
     private let viewId: Int64
     private var methodChannel: FlutterMethodChannel?
     private var connection: SRTConnection?
@@ -16,7 +27,7 @@ final class SrtPlayerPlatformView: NSObject, FlutterPlatformView {
 
     init(frame: CGRect, viewId: Int64, args: [String: Any?], binaryMessenger: FlutterBinaryMessenger) {
         self.viewId = viewId
-        container = UIView(frame: frame)
+        container = SrtPlayerContainerView(frame: frame)
         container.backgroundColor = .black
         super.init()
 
@@ -55,17 +66,16 @@ final class SrtPlayerPlatformView: NSObject, FlutterPlatformView {
         guard !started else { return }
         started = true
 
-        let hkView = MTHKView(frame: frame)
+        let hkView = MTHKView(frame: container.bounds)
         hkView.videoGravity = .resizeAspect
-        hkView.translatesAutoresizingMaskIntoConstraints = false
+        hkView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        container.content = hkView
         container.addSubview(hkView)
-
-        NSLayoutConstraint.activate([
-            hkView.topAnchor.constraint(equalTo: container.topAnchor),
-            hkView.bottomAnchor.constraint(equalTo: container.bottomAnchor),
-            hkView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            hkView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-        ])
+        print("[SrtPlayer] start url=\(sanitizedUrl(url)) frame=\(container.bounds)")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self, weak hkView] in
+            guard let self, let hkView else { return }
+            print("[SrtPlayer] view frame=\(hkView.frame) bounds=\(hkView.bounds) drawable=\(hkView.drawableSize) window=\(hkView.window != nil) container=\(self.container.bounds)")
+        }
 
         let conn = SRTConnection()
         let str = SRTStream(connection: conn)
@@ -81,19 +91,39 @@ final class SrtPlayerPlatformView: NSObject, FlutterPlatformView {
 
         Task {
             do {
-                guard let srtUrl = URL(string: url) else { return }
+                guard let srtUrl = URL(string: url) else {
+                    print("[SrtPlayer] invalid url")
+                    return
+                }
                 try await conn.connect(srtUrl)
+                print("[SrtPlayer] connected")
                 await str.play()
+                print("[SrtPlayer] playing")
             } catch {
                 print("[SrtPlayer] Error: \(error)")
             }
         }
+    }
+
+    private func sanitizedUrl(_ url: String) -> String {
+        var components = URLComponents(string: url)
+        if let items = components?.queryItems {
+            components?.queryItems = items.map { item in
+                item.name == "passphrase"
+                    ? URLQueryItem(name: item.name, value: "***")
+                    : item
+            }
+        }
+        return components?.string ?? url
     }
 }
 
 final class AudioPlaybackOutput: NSObject, StreamOutput {
     private let engine: AVAudioEngine
     private let playerNode: AVAudioPlayerNode
+    private let statsLock = NSLock()
+    private var videoFrames = 0
+    private var audioFrames = 0
 
     override init() {
         engine = AVAudioEngine()
@@ -116,12 +146,27 @@ final class AudioPlaybackOutput: NSObject, StreamOutput {
 
     nonisolated func stream(_ stream: some StreamConvertible, didOutput audio: AVAudioBuffer, when: AVAudioTime) {
         guard let pcmBuffer = audio as? AVAudioPCMBuffer else { return }
+        statsLock.lock()
+        audioFrames += 1
+        let count = audioFrames
+        statsLock.unlock()
+        if count == 1 || count % 200 == 0 {
+            print("[SrtPlayer] decoded audio frames=\(count)")
+        }
         Task { @MainActor in
             self.playerNode.scheduleBuffer(pcmBuffer)
         }
     }
 
     nonisolated func stream(_ stream: some StreamConvertible, didOutput video: CMSampleBuffer) {
+        statsLock.lock()
+        videoFrames += 1
+        let count = videoFrames
+        statsLock.unlock()
+        if count == 1 || count % 30 == 0 {
+            let dims = video.formatDescription.map { CMVideoFormatDescriptionGetDimensions($0) } ?? CMVideoDimensions(width: 0, height: 0)
+            print("[SrtPlayer] decoded video frames=\(count) dims=\(dims.width)x\(dims.height) imageBuffer=\(video.imageBuffer != nil)")
+        }
     }
 }
 

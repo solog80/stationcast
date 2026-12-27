@@ -20,3 +20,8 @@
 -keepclassmembers class io.github.thibaultbee.streampack.core.elements.sources.audio.audiorecord.AudioRecordSource {
     private android.media.AudioRecord audioRecord;
 }
+
+# BroadcastEngine applies SRT send-rate limits after StreamPack connects by
+# reflecting to the live SRT socket. Keep the socket class and option enum names.
+-keep class io.github.thibaultbee.srtdroid.ktx.CoroutineSrtSocket { *; }
+-keep class io.github.thibaultbee.srtdroid.core.enums.SockOpt { *; }

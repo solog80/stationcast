@@ -1,5 +1,7 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -8,9 +10,9 @@ import 'package:station_broadcast/station_broadcast.dart';
 
 import '../broadcast/broadcast_controller.dart';
 import '../broadcast/providers.dart';
+import '../broadcast/remote_control.dart';
 import '../models/destination_preset.dart';
 import '../return_feed/return_feed_controller.dart';
-import '../services/broadcast_reporter.dart';
 import '../talkback/talkback_controller.dart';
 import '../theme/control_room_theme.dart';
 import '../utils/log.dart';
@@ -21,6 +23,7 @@ import 'widgets/control_bar.dart';
 import 'widgets/frame_guides_overlay.dart';
 import 'widgets/histogram_overlay.dart';
 import 'widgets/floating_return_feed.dart';
+import 'widgets/bonding_stats_overlay.dart';
 import 'widgets/on_air_indicator.dart';
 import 'widgets/talkback_indicator.dart';
 
@@ -46,7 +49,6 @@ class _BroadcastScreenState extends ConsumerState<BroadcastScreen>
   bool _cameraSettingsOpen = false;
   bool _oledDimmed = false;
   Timer? _chromeTimer;
-  Timer? _statusTimer;
   Timer? _inactivityTimer;
 
   @override
@@ -60,7 +62,6 @@ class _BroadcastScreenState extends ConsumerState<BroadcastScreen>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _chromeTimer?.cancel();
-    _statusTimer?.cancel();
     _inactivityTimer?.cancel();
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     super.dispose();
@@ -68,7 +69,6 @@ class _BroadcastScreenState extends ConsumerState<BroadcastScreen>
 
   Future<void> _handleSwitchToRadio() async {
     _chromeTimer?.cancel();
-    _statusTimer?.cancel();
     _inactivityTimer?.cancel();
     try {
       await ref.read(returnFeedControllerProvider.notifier).hide();
@@ -85,6 +85,29 @@ class _BroadcastScreenState extends ConsumerState<BroadcastScreen>
     // Camera stays active for streaming; dim overlay saves OLED power
   }
 
+  void _prewarmBonding(List<DestinationPreset> presets) {
+    if (presets.isEmpty) return;
+    DestinationPreset? def;
+    for (final p in presets) {
+      if (p.isDefault) {
+        def = p;
+        break;
+      }
+    }
+    def ??= presets.length == 1 ? presets.first : null;
+    if (def == null || def.protocol != BroadcastProtocol.srt || !def.bonding) {
+      return;
+    }
+    unawaited(
+      ref
+          .read(broadcastPluginProvider)
+          .prepareBonding(def.toDestinationConfig())
+          .catchError((Object e) {
+            log('[BroadcastScreen] SRTLA prewarm failed: $e');
+          }),
+    );
+  }
+
   Future<void> _setUp() async {
     final statuses = await [Permission.camera, Permission.microphone].request();
     final granted = statuses.values.every((s) => s.isGranted);
@@ -92,6 +115,14 @@ class _BroadcastScreenState extends ConsumerState<BroadcastScreen>
       setState(() => _permissionsDenied = true);
       return;
     }
+    // Warm destination presets while the camera initializes so the first
+    // GO LIVE tap doesn't wait on the BFF/network fetch.
+    unawaited(
+      ref.read(presetsProvider.future).then((presets) {
+        if (!mounted) return;
+        _prewarmBonding(presets);
+      }),
+    );
     final encoder = await ref.read(encoderSettingsProvider.future);
     await ref.read(broadcastControllerProvider.notifier).initialize(encoder);
     _restartChromeTimer();
@@ -126,7 +157,10 @@ class _BroadcastScreenState extends ConsumerState<BroadcastScreen>
   }
 
   Future<void> _goLive() async {
-    final presets = await ref.read(presetsProvider.future);
+    final cached = ref.read(presetsProvider).valueOrNull;
+    final presets = (cached != null && cached.isNotEmpty)
+        ? cached
+        : await ref.read(presetsProvider.future);
     if (!mounted) return;
     if (presets.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -149,12 +183,6 @@ class _BroadcastScreenState extends ConsumerState<BroadcastScreen>
         (presets.length == 1 ? presets.first : await _pickPreset(presets));
     if (preset == null) return;
     await ref.read(broadcastControllerProvider.notifier).goLive(preset);
-    _reportStatus(true, preset);
-    _statusTimer?.cancel();
-    _statusTimer = Timer.periodic(
-      const Duration(seconds: 10),
-      (_) => _reportStatus(true, preset),
-    );
     final feedConfig = await ref.read(returnFeedConfigProvider.future);
     if (feedConfig.autoplayOnLive && feedConfig.url.isNotEmpty) {
       await ref.read(returnFeedControllerProvider.notifier).show();
@@ -241,60 +269,19 @@ class _BroadcastScreenState extends ConsumerState<BroadcastScreen>
     ).push(MaterialPageRoute<void>(builder: (_) => const SettingsScreen()));
   }
 
-  Future<void> _reportStatus(bool isLive, [DestinationPreset? preset]) async {
-    final config = ref.read(returnFeedConfigProvider).valueOrNull;
-    if (config == null) return;
-    final state = ref.read(broadcastControllerProvider);
-    final stats = ref.read(statsProvider).valueOrNull;
-    final feedState = ref.read(returnFeedControllerProvider);
-    final streamUrl = preset != null
-        ? preset.protocol == BroadcastProtocol.srt
-              ? 'srt://${preset.host}:${preset.port}${preset.streamId.isNotEmpty ? '?streamid=${preset.streamId}' : ''}'
-              : preset.protocol == BroadcastProtocol.webrtc
-              ? preset.webrtcUrl
-              : preset.rtmpUrl.isNotEmpty
-              ? '${preset.rtmpUrl}/${preset.streamKey}'
-              : ''
-        : '';
-    await ref
-        .read(broadcastReporterProvider)
-        .reportStatus(
-          broadcasterId: config.broadcasterId,
-          broadcasterName: config.broadcasterName,
-          isLive: isLive,
-          uptime: state.liveSince != null
-              ? DateTime.now().difference(state.liveSince!).inSeconds
-              : 0,
-          bitrate: stats?.bitrateBps ?? 0,
-          rttMs: stats?.rttMs ?? 0.0,
-          packetsDropped: stats?.packetsDropped ?? 0,
-          returnFeedUrl: config.url,
-          talkbackActive: feedState.visible,
-          streamUrl: streamUrl,
-        );
-  }
-
   @override
   Widget build(BuildContext context) {
+    ref.listen(presetsProvider, (_, next) {
+      final list = next.valueOrNull;
+      if (list != null) _prewarmBonding(list);
+    });
+
     final state = ref.watch(broadcastControllerProvider);
     final feedState = ref.watch(returnFeedControllerProvider);
+    ref.watch(remoteBroadcastControlProvider);
 
     // Auto-start/stop talkback when going live
     ref.watch(talkbackAutoProvider);
-
-    // Report offline when broadcast stops
-    final wasLive = ref.watch(
-      broadcastControllerProvider.select(
-        (s) =>
-            s.connection == BroadcastConnectionState.live ||
-            s.connection == BroadcastConnectionState.connecting,
-      ),
-    );
-    if (!wasLive && _statusTimer != null) {
-      _statusTimer?.cancel();
-      _statusTimer = null;
-      _reportStatus(false);
-    }
 
     if (_permissionsDenied) {
       return Scaffold(
@@ -499,6 +486,11 @@ class _ChromeOverlay extends ConsumerWidget {
                   ),
                 ],
               ),
+              const SizedBox(height: 6),
+              const Align(
+                alignment: Alignment.centerRight,
+                child: BondingStatsOverlay(),
+              ),
               const Spacer(),
               // Zoom pills
               const ZoomPills(),
@@ -581,18 +573,154 @@ class _StatsReadout extends ConsumerWidget {
   }
 }
 
-/// VU meter. Watches only the audio level so the fast (20 Hz) updates repaint a
-/// single small CustomPaint instead of the whole screen tree.
-class _AudioMeterFeed extends ConsumerWidget {
+/// VU meter. Listens to audio-level updates without rebuilding: levels are
+/// pushed into a ValueNotifier so the meter repaints a single CustomPaint
+/// (30 Hz) instead of scheduling widget rebuilds/vsync frames on every update.
+class _AudioMeterFeed extends ConsumerStatefulWidget {
   const _AudioMeterFeed();
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final levels = ref.watch(
+  ConsumerState<_AudioMeterFeed> createState() => _AudioMeterFeedState();
+}
+
+class _AudioMeterFeedState extends ConsumerState<_AudioMeterFeed> {
+  final _levels = ValueNotifier<List<double>>(const [-60.0, -60.0]);
+
+  @override
+  void dispose() {
+    _levels.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    ref.listen<List<double>?>(
       statsProvider.select((a) => a.valueOrNull?.audioLevelDb),
+      (_, next) {
+        if (next != null) _levels.value = next;
+      },
     );
-    if (levels == null) return const SizedBox.shrink();
-    return AudioMeter(levelsDb: levels);
+    return AudioMeter(levels: _levels);
+  }
+}
+
+/// Android-only bridge: computes audio-meter ballistics in Dart (single shared
+/// implementation with the iOS Flutter meter) and pushes bar fractions to the
+/// thin native [AudioMeterView]. It never rebuilds or repaints Flutter widgets,
+/// so the Flutter view stays idle during live streaming.
+class _NativeAudioMeterBridge extends ConsumerStatefulWidget {
+  const _NativeAudioMeterBridge();
+
+  @override
+  ConsumerState<_NativeAudioMeterBridge> createState() =>
+      _NativeAudioMeterBridgeState();
+}
+
+class _NativeAudioMeterBridgeState
+    extends ConsumerState<_NativeAudioMeterBridge> {
+  static const _interval = Duration(milliseconds: 33);
+
+  late final StationBroadcast _plugin;
+  Timer? _ticker;
+  DateTime _lastStep = DateTime.now();
+  AudioMeterChannelState _left = const AudioMeterChannelState();
+  AudioMeterChannelState _right = const AudioMeterChannelState();
+  double _inL = AudioMeterBallistics.floorDb;
+  double _inR = AudioMeterBallistics.floorDb;
+
+  bool _lastVisible = false;
+  double? _lastLF;
+  double? _lastLP;
+  double? _lastLPDb;
+  double? _lastRF;
+  double? _lastRP;
+  double? _lastRPDb;
+  int _ticks = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _plugin = ref.read(broadcastPluginProvider);
+    _lastStep = DateTime.now();
+    _ticker = Timer.periodic(_interval, (_) => _step());
+  }
+
+  @override
+  void dispose() {
+    _ticker?.cancel();
+    _send(visible: false, force: true);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    ref.listen<List<double>?>(
+      statsProvider.select((a) => a.valueOrNull?.audioLevelDb),
+      (_, next) {
+        if (next == null || next.isEmpty) return;
+        _inL = next[0];
+        _inR = next.length > 1 ? next[1] : _inL;
+      },
+    );
+    return const SizedBox.shrink();
+  }
+
+  void _step() {
+    final now = DateTime.now();
+    final dt = now.difference(_lastStep).inMicroseconds / 1000000.0;
+    _lastStep = now;
+    if (dt <= 0) return;
+    _left = _left.step(_inL, dt);
+    _right = _right.step(_inR, dt);
+    // Re-sync once a second so a recreated platform view still becomes visible.
+    _ticks++;
+    final resync = _ticks >= 30;
+    if (resync) _ticks = 0;
+    _send(visible: true, force: resync);
+  }
+
+  static double _fraction(double db) =>
+      ((db - AudioMeterBallistics.floorDb) /
+              (-AudioMeterBallistics.floorDb))
+          .clamp(0.0, 1.0);
+
+  void _send({required bool visible, bool force = false}) {
+    final lf = _fraction(_left.levelDb);
+    final lp = _fraction(_left.peakDb);
+    final lpd = _left.peakDb;
+    final rf = _fraction(_right.levelDb);
+    final rp = _fraction(_right.peakDb);
+    final rpd = _right.peakDb;
+    if (!force &&
+        visible == _lastVisible &&
+        lf == _lastLF &&
+        lp == _lastLP &&
+        lpd == _lastLPDb &&
+        rf == _lastRF &&
+        rp == _lastRP &&
+        rpd == _lastRPDb) {
+      return;
+    }
+    _lastVisible = visible;
+    _lastLF = lf;
+    _lastLP = lp;
+    _lastLPDb = lpd;
+    _lastRF = rf;
+    _lastRP = rp;
+    _lastRPDb = rpd;
+    unawaited(
+      _plugin
+          .updateAudioMeter(
+            visible: visible,
+            leftLevelFraction: lf,
+            leftPeakFraction: lp,
+            leftPeakDb: lpd,
+            rightLevelFraction: rf,
+            rightPeakFraction: rp,
+            rightPeakDb: rpd,
+          )
+          .catchError((Object _) {}),
+    );
   }
 }
 
@@ -810,29 +938,28 @@ class _CameraLayerState extends ConsumerState<_CameraLayer>
         : cameraAspectRatio;
 
     return RepaintBoundary(
-      child: GestureDetector(
-        onTapUp: _onTap,
-        child: Stack(
-          children: [
-            Center(
-              child: Container(
-                color: Colors.black,
-                child: AspectRatio(
-                  aspectRatio: displayAspectRatio,
-                  child: const NativeCameraPreview(key: ValueKey('camera')),
-                ),
+      child: Stack(
+        children: [
+          Center(
+            child: Container(
+              color: Colors.black,
+              child: AspectRatio(
+                aspectRatio: displayAspectRatio,
+                child: const NativeCameraPreview(key: ValueKey('camera')),
               ),
             ),
-            // Frame guides
-            if (ref.watch(broadcastControllerProvider).showFrameGuides)
-              const Positioned.fill(
-                child: IgnorePointer(child: FrameGuidesOverlay()),
-              ),
+          ),
+          // Frame guides
+          if (ref.watch(broadcastControllerProvider).showFrameGuides)
+            const Positioned.fill(
+              child: IgnorePointer(child: FrameGuidesOverlay()),
+            ),
 
-            if (_focusPoint != null)
-              Positioned(
-                left: _focusPoint!.dx - 30,
-                top: _focusPoint!.dy - 30,
+          if (_focusPoint != null)
+            Positioned(
+              left: _focusPoint!.dx - 30,
+              top: _focusPoint!.dy - 30,
+              child: IgnorePointer(
                 child: Container(
                   width: 60,
                   height: 60,
@@ -847,8 +974,17 @@ class _CameraLayerState extends ConsumerState<_CameraLayer>
                   ),
                 ),
               ),
-          ],
-        ),
+            ),
+
+          // UIKit platform views consume touches on iOS, so keep the tap
+          // detector above the preview instead of wrapping it.
+          Positioned.fill(
+            child: GestureDetector(
+              behavior: HitTestBehavior.translucent,
+              onTapUp: _onTap,
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -905,14 +1041,21 @@ class _OverlaysLayer extends ConsumerWidget {
             child: SingleChildScrollView(child: CameraControlsStrip()),
           ),
 
-        // Audio meter — isolated consumer so 20 Hz audio levels only rebuild this
-        // tiny widget instead of the whole camera/overlay tree.
+        // Audio meter — on Android it is painted natively inside the camera
+        // preview view (avoids continuous Flutter frames under HCPP); on iOS it
+        // stays the shared Flutter widget.
         if (chromeVisible && !oledDimmed && state.isLive)
-          const Positioned(
-            left: 12,
+          Positioned(
+            left: 12 + MediaQuery.paddingOf(context).left,
             top: 0,
             bottom: 0,
-            child: RepaintBoundary(child: Center(child: _AudioMeterFeed())),
+            child: RepaintBoundary(
+              child: Center(
+                child: defaultTargetPlatform == TargetPlatform.android
+                    ? const _NativeAudioMeterBridge()
+                    : const _AudioMeterFeed(),
+              ),
+            ),
           ),
 
         // Histogram — inside safe area guide bottom-right

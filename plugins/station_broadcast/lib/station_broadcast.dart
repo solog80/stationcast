@@ -22,10 +22,16 @@ class StationBroadcast {
     @visibleForTesting EventChannel? eventsChannel,
     @visibleForTesting EventChannel? statsChannel,
     @visibleForTesting EventChannel? histogramChannel,
-  })  : _channel = methodChannel ?? const MethodChannel('tv.stationcast/broadcast'),
-        _events = eventsChannel ?? const EventChannel('tv.stationcast/broadcast/events'),
-        _stats = statsChannel ?? const EventChannel('tv.stationcast/broadcast/stats'),
-        _histogram = histogramChannel ?? const EventChannel('tv.stationcast/broadcast/histogram');
+  }) : _channel =
+           methodChannel ?? const MethodChannel('tv.stationcast/broadcast'),
+       _events =
+           eventsChannel ??
+           const EventChannel('tv.stationcast/broadcast/events'),
+       _stats =
+           statsChannel ?? const EventChannel('tv.stationcast/broadcast/stats'),
+       _histogram =
+           histogramChannel ??
+           const EventChannel('tv.stationcast/broadcast/histogram');
 
   final MethodChannel _channel;
   final EventChannel _events;
@@ -76,6 +82,11 @@ class StationBroadcast {
     return _channel.invokeMethod('initialize', params);
   }
 
+  /// Pre-warms the SRTLA bonding proxy/registration in the background so the
+  /// first GO LIVE doesn't wait for REG1/REG2/REG3.
+  Future<void> prepareBonding(DestinationConfig destination) =>
+      _channel.invokeMethod('prepareBonding', destination.toMap());
+
   /// Connects to the destination and starts publishing.
   Future<void> startStream(DestinationConfig destination) =>
       _channel.invokeMethod('startStream', destination.toMap());
@@ -98,16 +109,20 @@ class StationBroadcast {
       _channel.invokeMethod('setTorch', {'enabled': enabled});
 
   /// [ratio] is a zoom ratio, 1.0 = no zoom. Clamped natively to device range.
-  Future<void> setZoom(double ratio) => _channel.invokeMethod('setZoom', {'ratio': ratio});
+  Future<void> setZoom(double ratio) =>
+      _channel.invokeMethod('setZoom', {'ratio': ratio});
 
-  Future<void> setMuted(bool muted) => _channel.invokeMethod('setMuted', {'muted': muted});
+  Future<void> setMuted(bool muted) =>
+      _channel.invokeMethod('setMuted', {'muted': muted});
 
   /// Changes the video bitrate while streaming (manual adjust / adaptive hook).
   Future<void> setVideoBitrate(int bps) =>
       _channel.invokeMethod('setVideoBitrate', {'bps': bps});
 
   Future<List<BroadcastAudioDevice>> getAudioDevices() async {
-    final result = await _channel.invokeMethod<List<Object?>>('getAudioDevices');
+    final result = await _channel.invokeMethod<List<Object?>>(
+      'getAudioDevices',
+    );
     return (result ?? const [])
         .map((e) => BroadcastAudioDevice.fromMap(e as Map<Object?, Object?>))
         .toList();
@@ -144,6 +159,26 @@ class StationBroadcast {
   Future<Uint8List?> takeSnapshot() =>
       _channel.invokeMethod<Uint8List>('takeSnapshot');
 
+  /// Pushes audio-meter ballistics to the native Android meter overlay
+  /// (values are 0..1 bar fractions plus peak dBFS). Not used on iOS.
+  Future<void> updateAudioMeter({
+    required bool visible,
+    required double leftLevelFraction,
+    required double leftPeakFraction,
+    required double leftPeakDb,
+    required double rightLevelFraction,
+    required double rightPeakFraction,
+    required double rightPeakDb,
+  }) => _channel.invokeMethod('updateAudioMeter', <String, Object?>{
+    'visible': visible,
+    'leftLevelFraction': leftLevelFraction,
+    'leftPeakFraction': leftPeakFraction,
+    'leftPeakDb': leftPeakDb,
+    'rightLevelFraction': rightLevelFraction,
+    'rightPeakFraction': rightPeakFraction,
+    'rightPeakDb': rightPeakDb,
+  });
+
   /// Mirrors/flips the front camera output.
   Future<void> setMirrorFrontCamera(bool enabled) =>
       _channel.invokeMethod('setMirrorFrontCamera', {'enabled': enabled});
@@ -174,8 +209,8 @@ class StationBroadcast {
       _channel.invokeMethod('camera2SetIsoSensitivity', {'iso': iso});
 
   /// Enable/disable video stabilization.
-  Future<void> camera2SetVideoStabilization(bool enabled) =>
-      _channel.invokeMethod('camera2SetVideoStabilization', {'enabled': enabled});
+  Future<void> camera2SetVideoStabilization(bool enabled) => _channel
+      .invokeMethod('camera2SetVideoStabilization', {'enabled': enabled});
 
   /// Set flash mode (off, on, auto, torch).
   Future<void> camera2SetFlashMode(String mode) =>
@@ -198,7 +233,9 @@ class StationBroadcast {
 
   /// Get available camera capabilities and ranges.
   Future<Map<String, dynamic>> camera2GetCapabilities() async {
-    final result = await _channel.invokeMethod<Map<Object?, Object?>>('camera2GetCapabilities');
+    final result = await _channel.invokeMethod<Map<Object?, Object?>>(
+      'camera2GetCapabilities',
+    );
     return result?.cast<String, dynamic>() ?? {};
   }
 

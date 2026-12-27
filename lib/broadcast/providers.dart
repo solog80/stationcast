@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:station_broadcast/station_broadcast.dart';
@@ -29,17 +30,30 @@ final broadcastControllerProvider =
       BroadcastController.new,
     );
 
-/// Link statistics straight from the native engine (~1 Hz while live).
+/// Link statistics straight from the native engine (~1 Hz while live), with
+/// audio-level and network-signal samples merged into the latest full snapshot.
 final statsProvider = StreamProvider<StreamStats>((ref) {
   final raw = ref.watch(broadcastPluginProvider).stats;
-  var lastFull = StreamStats();
+  var lastFull = const StreamStats();
+  var lastNetwork = const NetworkSignalState();
   return raw.map((s) {
-    // Merge: if map only has audioLevelDb, merge into last full stats
-    if (s.bitrateBps == 0 && s.rttMs == 0 && s.packetsSent == 0) {
-      return lastFull.copyWithAudioLevel(s.audioLevelDb);
+    switch (s.kind) {
+      case StreamStatsKind.audio:
+        return lastFull.copyWith(
+          audioLevelDb: s.audioLevelDb,
+          network: lastNetwork,
+        );
+      case StreamStatsKind.network:
+        lastNetwork = s.network;
+        return lastFull.copyWith(network: lastNetwork);
+      case StreamStatsKind.stats:
+        lastNetwork = s.network;
+        lastFull = s.copyWith(
+          audioLevelDb: lastFull.audioLevelDb,
+          network: s.network,
+        );
+        return lastFull;
     }
-    lastFull = s;
-    return s;
   });
 });
 
@@ -49,26 +63,9 @@ class PresetsNotifier extends AsyncNotifier<List<DestinationPreset>> {
   Future<List<DestinationPreset>> build() async {
     final repo = ref.read(settingsRepositoryProvider);
     final local = await repo.loadPresets();
-    var result = local;
     final auth = ref.read(authServiceProvider);
 
     if (auth.isSignedIn) {
-      // Initial pull from the dashboard-provisioned tv.destinations (BFF first,
-      // then the mesh directly if the BFF is unreachable).
-      Map<String, dynamic>? tv;
-      try {
-        tv = await fetchTvConfig();
-      } catch (_) {}
-      tv ??= _tvFromMeshConfig(
-        await ref.read(meshBroadcastConfigProvider).fetchConfig(),
-      );
-      final remotes = _destinationsFromTv(tv);
-      if (remotes != null) {
-        result = remotes;
-        await repo.savePresets(remotes);
-        log('[Presets] loaded ${remotes.length} remote destination(s)');
-      }
-
       // Live updates when the dashboard adds/edits destinations.
       var disposed = false;
       final sub = ref.read(meshBroadcastConfigProvider).configChanges().listen((
@@ -88,9 +85,33 @@ class PresetsNotifier extends AsyncNotifier<List<DestinationPreset>> {
         disposed = true;
         sub.cancel();
       });
+
+      // Return cached presets immediately; refresh from BFF in background so
+      // the first GO LIVE tap never waits on network I/O.
+      unawaited(() async {
+        Map<String, dynamic>? tv;
+        try {
+          tv = await fetchTvConfig();
+        } catch (_) {}
+        if (disposed) return;
+        if (tv == null) {
+          try {
+            tv = _tvFromMeshConfig(
+              await ref.read(meshBroadcastConfigProvider).fetchConfig(),
+            );
+          } catch (_) {}
+        }
+        if (disposed) return;
+        final remotes = _destinationsFromTv(tv);
+        if (remotes != null) {
+          await repo.savePresets(remotes);
+          state = AsyncData(remotes);
+          log('[Presets] loaded ${remotes.length} remote destination(s)');
+        }
+      }());
     }
 
-    return result;
+    return local;
   }
 
   Future<void> upsert(DestinationPreset preset) async {
@@ -151,24 +172,10 @@ class EncoderSettingsNotifier extends AsyncNotifier<EncoderSettings> {
   @override
   Future<EncoderSettings> build() async {
     final repo = ref.read(settingsRepositoryProvider);
-    var local = await repo.loadEncoderSettings();
+    final local = await repo.loadEncoderSettings();
     final auth = ref.read(authServiceProvider);
 
     if (auth.isSignedIn) {
-      Map<String, dynamic>? tv;
-      try {
-        tv = await fetchTvConfig();
-      } catch (_) {}
-      try {
-        tv ??= _tvFromMeshConfig(
-          await ref.read(meshBroadcastConfigProvider).fetchConfig(),
-        );
-      } catch (_) {}
-      if (tv != null) {
-        local = encoderSettingsFromTv(local, tv);
-        await repo.saveEncoderSettings(local);
-      }
-
       var disposed = false;
       final sub = ref.read(meshBroadcastConfigProvider).configChanges().listen((
         row,
@@ -187,6 +194,24 @@ class EncoderSettingsNotifier extends AsyncNotifier<EncoderSettings> {
         disposed = true;
         sub.cancel();
       });
+      unawaited(() async {
+        Map<String, dynamic>? tv;
+        try {
+          tv = await fetchTvConfig();
+        } catch (_) {}
+        try {
+          tv ??= _tvFromMeshConfig(
+            await ref.read(meshBroadcastConfigProvider).fetchConfig(),
+          );
+        } catch (_) {}
+        if (disposed || tv == null) return;
+        final cur = state.valueOrNull ?? local;
+        final next = encoderSettingsFromTv(cur, tv);
+        if (_encoderEquals(cur, next)) return;
+        await repo.saveEncoderSettings(next);
+        state = AsyncData(next);
+        log('[Encoder] initial remote refresh');
+      }());
     }
     return local;
   }
@@ -226,16 +251,38 @@ class CameraSettingsNotifier extends AsyncNotifier<CameraSettings> {
   Future<CameraSettings> build() =>
       ref.read(settingsRepositoryProvider).loadCameraSettings();
 
+  Future<void> saveZoomOnly(double zoom) async {
+    final old = state.valueOrNull;
+    if (old == null) return;
+    final next = old.copyWith(zoom: zoom);
+    state = AsyncData(next);
+    await ref.read(settingsRepositoryProvider).saveCameraSettings(next);
+  }
+
   Future<void> save(CameraSettings settings) async {
     final oldSettings = state.valueOrNull;
     state = AsyncData(settings);
     await ref.read(settingsRepositoryProvider).saveCameraSettings(settings);
 
-    // Only apply changed settings to avoid resetting pinch zoom or other native state
+    // Only apply changed settings to avoid resetting zoom, EIS or focus state.
     try {
       final broadcastController = ref.read(
         broadcastControllerProvider.notifier,
       );
+
+      // Zoom-only change: don't re-apply EIS/focus/exposure and cause FOV jumps.
+      if (oldSettings != null &&
+          oldSettings.zoom != settings.zoom &&
+          oldSettings.whiteBalance == settings.whiteBalance &&
+          oldSettings.exposureCompensation == settings.exposureCompensation &&
+          oldSettings.isoSensitivity == settings.isoSensitivity &&
+          oldSettings.focusMode == settings.focusMode &&
+          oldSettings.flashMode == settings.flashMode &&
+          oldSettings.videoStabilization == settings.videoStabilization) {
+        log('[CameraSettings] Only zoom changed: ${settings.zoom}');
+        await broadcastController.setCameraZoom(settings.zoom);
+        return;
+      }
 
       // Check if only videoStabilization changed
       if (oldSettings != null &&

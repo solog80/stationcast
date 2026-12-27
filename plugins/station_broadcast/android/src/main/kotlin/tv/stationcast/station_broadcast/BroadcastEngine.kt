@@ -12,6 +12,7 @@ import android.media.AudioRecord
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
+import android.content.pm.ApplicationInfo
 import android.media.MediaMuxer
 import android.media.MediaRecorder
 import android.os.Build
@@ -39,6 +40,9 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /** StreamPack-based broadcast engine: camera+mic capture, SRT publish. */
 class BroadcastEngine(private val context: Context) {
@@ -86,6 +90,7 @@ class BroadcastEngine(private val context: Context) {
                 maxBandwidth = totalBytesPerSecond * 3 / 2,
                 inputBandwidth = totalBytesPerSecond,
                 enableTooLatePacketDrop = true,
+                enableMessageApi = true,
                 passphrase = passphrase,
                 streamId = streamId,
                 mode = SrtUrl.Mode.CALLER
@@ -93,8 +98,89 @@ class BroadcastEngine(private val context: Context) {
         )
     }
 
+    private fun findSrtSocket(root: Any?): Any? {
+        val visited = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Any, Boolean>())
+        fun search(obj: Any?, depth: Int): Any? {
+            if (obj == null || depth > 7 || !visited.add(obj)) return null
+            val cls = obj.javaClass
+            val name = cls.name
+            if (name == "io.github.thibaultbee.srtdroid.ktx.CoroutineSrtSocket") {
+                return obj
+            }
+            if (obj is String || obj is Number || obj is Boolean ||
+                name.startsWith("java.") || name.startsWith("android.") ||
+                name.startsWith("kotlin.") || name.startsWith("kotlinx.")) return null
+            var c: Class<*>? = cls
+            while (c != null && c != Any::class.java) {
+                for (f in c.declaredFields) {
+                    if (java.lang.reflect.Modifier.isStatic(f.modifiers)) continue
+                    try {
+                        f.isAccessible = true
+                        val found = search(f.get(obj), depth + 1)
+                        if (found != null) return found
+                    } catch (_: Throwable) {}
+                }
+                c = c.superclass
+            }
+            return null
+        }
+        return search(root, 0)
+    }
+
+    /** StreamPack resets MAXBW=0 in SrtSink.startStream(); re-apply a real send cap afterwards. */
+    private fun applySrtSendCap(streamer: Any, videoBitrate: Int, audioBitrate: Int) {
+        val totalBytesPerSecond = maxOf(1L, (videoBitrate + audioBitrate).toLong() / 8L)
+        val maxBytesPerSecond = totalBytesPerSecond * 3L / 2L
+        try {
+            val endpoint = (streamer as? io.github.thibaultbee.streampack.core.pipelines.outputs.encoding.IEncodingPipelineOutput)?.endpoint
+            val socket = findSrtSocket(endpoint)
+            if (socket == null) {
+                android.util.Log.w(
+                    "[BroadcastEngine]",
+                    "SRT send cap skipped: SRT socket not found (endpoint=${endpoint?.javaClass?.name})"
+                )
+                return
+            }
+            val optClass = Class.forName("io.github.thibaultbee.srtdroid.core.enums.SockOpt")
+            val options = optClass.enumConstants?.associateBy { (it as Enum<*>).name } ?: emptyMap()
+            val maxOpt = options["MAXBW"] ?: return
+            val inputOpt = options["INPUTBW"] ?: return
+            val setter = socket.javaClass.methods.firstOrNull {
+                it.name == "setSockFlag" && it.parameterTypes.size == 2
+            } ?: return
+            setter.invoke(socket, maxOpt, maxBytesPerSecond)
+            setter.invoke(socket, inputOpt, totalBytesPerSecond)
+            android.util.Log.i(
+                "[BroadcastEngine]",
+                "SRT send cap applied: INPUTBW=$totalBytesPerSecond B/s MAXBW=$maxBytesPerSecond B/s"
+            )
+        } catch (t: Throwable) {
+            android.util.Log.w("[BroadcastEngine]", "SRT send cap failed: ${t.message}")
+        }
+    }
+
     var streamer: DualStreamer? = null
         private set
+    @Volatile
+    private var bondingProxy: SrtlaBondingProxy? = null
+    @Volatile
+    private var bondingProxyKey: String? = null
+    private val bondingStatsMonitor = BondingStatsMonitor()
+    private var networkSignalJob: Job? = null
+    @Volatile
+    private var lastNetworkSignals: Map<String, Any?> = BondingStatsMonitor.emptyStats()
+    @Volatile
+    private var configuredVideoBitrateBps: Int = 1_500_000
+    @Volatile
+    private var configuredAudioBitrateBps: Int = 128_000
+    @Volatile
+    private var desiredZoom: Float? = null
+    @Volatile
+    private var appliedZoom: Float? = null
+    @Volatile
+    private var desiredVideoStabilization: Boolean? = null
+    @Volatile
+    private var appliedVideoStabilization: Boolean? = null
 
     private var recordingFilePath: String? = null
     private var recordingEncoder: MediaCodec? = null
@@ -118,11 +204,40 @@ class BroadcastEngine(private val context: Context) {
     private var preferredAudioDeviceId: String? = null
     private var previewSurface: android.view.Surface? = null
     private var attachedPreviewSurface: android.view.Surface? = null
+    private var attachedPreviewSource: ICameraSource? = null
     private var previewAttachJob: kotlinx.coroutines.Job? = null
     private var fixedPreviewWidth = 0
     private var fixedPreviewHeight = 0
     var previewSurfaceView: android.view.SurfaceView? = null
+    @Volatile
+    internal var audioMeterView: AudioMeterView? = null
+
+    fun updateAudioMeter(
+        visible: Boolean,
+        leftLevel: Float,
+        leftPeak: Float,
+        leftPeakDb: Float,
+        rightLevel: Float,
+        rightPeak: Float,
+        rightPeakDb: Float,
+    ) {
+        audioMeterView?.update(
+            visible,
+            leftLevel,
+            leftPeak,
+            leftPeakDb,
+            rightLevel,
+            rightPeak,
+            rightPeakDb,
+        )
+    }
     private var orientationListener: android.view.OrientationEventListener? = null
+    private val initializeMutex = Mutex()
+    private val bondingPrepareLock = Any()
+
+    // Verbose diagnostics only in debuggable (debug/profile) builds.
+    private val debugLogs =
+        (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
 
     fun startHistogram() {
         if (histogramJob?.isActive == true) return
@@ -134,6 +249,7 @@ class BroadcastEngine(private val context: Context) {
 
             while (isActive) {
                 val sv = previewSurfaceView ?: run { delay(500); continue }
+                val tickStartNs = System.nanoTime()
                 val bitmap = try {
                     val b = android.graphics.Bitmap.createBitmap(128, 72, android.graphics.Bitmap.Config.ARGB_8888)
                     val lock = kotlinx.coroutines.CompletableDeferred<Boolean>()
@@ -166,6 +282,7 @@ class BroadcastEngine(private val context: Context) {
                     }
                     bitmap.recycle()
                 }
+                PerfMonitor.recordHistogramTick(System.nanoTime() - tickStartNs)
                 delay(250) // 4 FPS update rate saves ~73% CPU load & heat
             }
         }
@@ -177,13 +294,20 @@ class BroadcastEngine(private val context: Context) {
     }
 
     @RequiresPermission(allOf = [Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO])
-    suspend fun initialize(args: Map<*, *>) {
+    suspend fun initialize(args: Map<*, *>) = initializeMutex.withLock {
+        initializeLocked(args)
+    }
+
+    @RequiresPermission(allOf = [Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO])
+    private suspend fun initializeLocked(args: Map<*, *>) {
         val current = streamer ?: cameraDualStreamer(context).also { streamer = it }
         val width = (args["width"] as Number? ?: 1280).toInt()
         val height = (args["height"] as Number? ?: 720).toInt()
         val fps = (args["fps"] as Number? ?: 30).toInt()
         val videoBitrate = (args["videoBitrateBps"] as Number? ?: 3_000_000).toInt()
         val audioBitrate = (args["audioBitrateBps"] as Number? ?: 128_000).toInt()
+        configuredVideoBitrateBps = videoBitrate
+        configuredAudioBitrateBps = audioBitrate
         val mimeType = when (args["codec"] as String?) {
             "hevc" -> MediaFormat.MIMETYPE_VIDEO_HEVC
             else -> MediaFormat.MIMETYPE_VIDEO_AVC
@@ -265,31 +389,18 @@ class BroadcastEngine(private val context: Context) {
 
         android.util.Log.d("[BroadcastEngine]", "Stream encoder config: ${width}x${height}@${fps}fps ${videoBitrate / 1_000_000}Mbps")
 
-        // Set rotation based on device orientation at init time
-        val initialRotation = if (deviceOrientation == android.content.res.Configuration.ORIENTATION_PORTRAIT) {
-            android.view.Surface.ROTATION_90
-        } else {
-            android.view.Surface.ROTATION_0
-        }
+        // Follow the current display rotation. StreamPack expects Surface rotation
+        // (0 = natural portrait display, 90/270 = landscape display), not the
+        // Configuration.ORIENTATION_* constants. This is refreshed again at
+        // startStream so rotating the phone after app launch is respected.
+        val initialRotation = currentDisplayRotation()
         current.setTargetRotation(initialRotation)
-        android.util.Log.d("[BroadcastEngine]", "Initial target rotation=$initialRotation (locked for stream duration)")
+        android.util.Log.d("[BroadcastEngine]", "Initial target rotation=$initialRotation (display rotation)")
 
         startForegroundService()
-
-        previewSurface?.let { surface ->
-            if (surface.isValid) {
-                val src = cameraSource()
-                if (src != null) {
-                    try {
-                        src.setPreview(surface)
-                        src.startPreview()
-                        android.util.Log.d("[BroadcastEngine]", "Initialized camera preview on surface")
-                    } catch (e: Exception) {
-                        android.util.Log.w("[BroadcastEngine]", "Failed to start preview on initialize: ${e.message}")
-                    }
-                }
-            }
-        }
+        startNetworkSignalPolling()
+        startPreviewAttachmentWatcher()
+        PerfMonitor.start(scope, debugLogs)
     }
 
     private var baseWidth = 0
@@ -309,9 +420,83 @@ class BroadcastEngine(private val context: Context) {
         // Stream always uses landscape (streamWidth x streamHeight)
     }
 
+    private fun currentDisplayRotation(): Int =
+        androidx.core.content.ContextCompat.getDisplayOrDefault(context).rotation
+
+    private fun bondingKey(host: String, port: Int, wifi: Int, cell: Int, eth: Int, adaptive: Boolean, minPct: Int, redundancy: Int): String =
+        "$host:$port:w$wifi:c$cell:e$eth:a$adaptive:m$minPct:r$redundancy"
+
+    private fun parseRedundancy(args: Map<*, *>): Int =
+        ((args["redundancyCopies"] as Number?)?.toInt() ?: 1).coerceIn(1, 3)
+
+    private fun parseBondingWeights(args: Map<*, *>): Triple<IntArray, Boolean, Int> {
+        val wifi = ((args["wifiWeight"] as Number?)?.toInt() ?: 100).coerceIn(0, 1000)
+        val cell = ((args["cellWeight"] as Number?)?.toInt() ?: 100).coerceIn(0, 1000)
+        val eth = ((args["ethernetWeight"] as Number?)?.toInt() ?: 100).coerceIn(0, 1000)
+        val adaptive = (args["adaptiveWeights"] as Boolean?) ?: true
+        val minPct = ((args["minWeightPercent"] as Number?)?.toInt() ?: 10).coerceIn(0, 100)
+        return Triple(intArrayOf(wifi, cell, eth), adaptive, minPct)
+    }
+
+    private fun ensureBondingProxy(
+        host: String,
+        port: Int,
+        wifi: Int,
+        cell: Int,
+        eth: Int,
+        adaptive: Boolean,
+        minPct: Int,
+        redundancy: Int
+    ): SrtlaBondingProxy {
+        val key = bondingKey(host, port, wifi, cell, eth, adaptive, minPct, redundancy)
+        val existing = bondingProxy
+        if (existing != null && bondingProxyKey == key) return existing
+        stopBondingProxy()
+        val proxy = SrtlaBondingProxy(
+            context, host, port, wifi, cell, eth, adaptive, minPct, redundancy
+        )
+        proxy.start()
+        bondingProxy = proxy
+        bondingProxyKey = key
+        PerfMonitor.setBondingProxy(proxy)
+        return proxy
+    }
+
+    /** Start SRTLA registration while the user is still on preview. */
+    suspend fun prepareBonding(args: Map<*, *>) {
+        val rawHost = (args["host"] as String?) ?: return
+        val rawPort = (args["port"] as Number?)?.toInt() ?: return
+        val target = resolveSrtlaTarget(rawHost, rawPort, true) ?: return
+        val (weights, adaptive, minPct) = parseBondingWeights(args)
+        val redundancy = parseRedundancy(args)
+        try {
+            withContext(Dispatchers.IO) {
+                synchronized(bondingPrepareLock) {
+                    ensureBondingProxy(
+                        target.first, target.second,
+                        weights[0], weights[1], weights[2], adaptive, minPct, redundancy
+                    )
+                }
+            }
+            android.util.Log.d("[BroadcastEngine]", "SRTLA prewarm started for ${target.first}:${target.second}")
+        } catch (t: Throwable) {
+            android.util.Log.w("[BroadcastEngine]", "SRTLA prewarm failed: ${t.message}")
+        }
+    }
+
     suspend fun startStream(args: Map<*, *>) {
         val current = requireNotNull(streamer) { "Engine not initialized" }
+        if (isStreamingRequested) {
+            android.util.Log.w("[BroadcastEngine]", "startStream ignored: already starting or streaming")
+            return
+        }
         emit("connecting", null)
+
+        // Lock to the orientation at the moment Go Live is pressed; changing
+        // rotation mid-stream is not supported by StreamPack.
+        val streamRotation = currentDisplayRotation()
+        current.setTargetRotation(streamRotation)
+        android.util.Log.d("[BroadcastEngine]", "startStream target rotation=$streamRotation (display rotation)")
 
         isStreamingRequested = true
         try {
@@ -328,31 +513,83 @@ class BroadcastEngine(private val context: Context) {
                     startWebRtcStream(url)
                 }
                 else -> {
-                    val streamVideoBitrate = (args["videoBitrateBps"] as Number?)?.toInt() ?: 3_000_000
-                    val streamAudioBitrate = (args["audioBitrateBps"] as Number?)?.toInt() ?: 128_000
-                    val descriptor = SrtMediaDescriptor(
-                        host = requireNotNull(args["host"] as String?) { "host required" },
-                        port = (args["port"] as Number? ?: 9000).toInt(),
-                        streamId = (args["streamId"] as String?)?.ifEmpty { null },
-                        passPhrase = (args["passphrase"] as String?)?.ifEmpty { null },
-                        latency = (args["latencyMs"] as Number?)?.toInt()
-                    )
-                    current.first.startStream(descriptor)
-                }
-            }
-
-            // Attach preview surface to StreamPack camera source for live preview during SRT/RTMP
-            previewSurface?.let { surface ->
-                if (surface.isValid) {
-                    val src = cameraSource()
-                    if (src != null) {
-                        try {
-                            src.setPreview(surface)
-                            src.startPreview()
-                            android.util.Log.d("[BroadcastEngine]", "Attached preview surface to StreamPack camera source")
-                        } catch (e: Exception) {
-                            android.util.Log.w("[BroadcastEngine]", "Failed to set preview surface: ${e.message}")
+                    val rawHost = requireNotNull(args["host"] as String?) { "host required" }
+                    val rawPort = (args["port"] as Number? ?: 9000).toInt()
+                    val streamId = (args["streamId"] as String?)?.ifEmpty { null }
+                    val passphrase = (args["passphrase"] as String?)?.ifEmpty { null }
+                    val latency = (args["latencyMs"] as Number?)?.toInt()
+                    val bonding = (args["bonding"] as Boolean?) ?: false
+                    val (weights, adaptiveWeights, minWeightPercent) = parseBondingWeights(args)
+                    val redundancyCopies = parseRedundancy(args)
+                    val wifiWeight = weights[0]
+                    val cellWeight = weights[1]
+                    val ethernetWeight = weights[2]
+                    val bondingTarget = resolveSrtlaTarget(rawHost, rawPort, bonding)
+                    if (bondingTarget != null) {
+                        android.util.Log.d(
+                            "[BroadcastEngine]",
+                            "SRTLA weights: wifi=$wifiWeight cell=$cellWeight eth=$ethernetWeight adaptive=$adaptiveWeights min=${minWeightPercent}% redundancy=$redundancyCopies"
+                        )
+                        val proxy = try {
+                            val p = withContext(Dispatchers.IO) {
+                                synchronized(bondingPrepareLock) {
+                                    ensureBondingProxy(
+                                        bondingTarget.first,
+                                        bondingTarget.second,
+                                        wifiWeight,
+                                        cellWeight,
+                                        ethernetWeight,
+                                        adaptiveWeights,
+                                        minWeightPercent,
+                                        redundancyCopies
+                                    )
+                                }
+                            }
+                            p.awaitReady()
+                            p
+                        } catch (t: Throwable) {
+                            stopBondingProxy()
+                            throw t
                         }
+                        try {
+                            val descriptor = buildSrtDescriptor(
+                                host = "127.0.0.1",
+                                port = proxy.localPort,
+                                streamId = streamId,
+                                passphrase = passphrase,
+                                latencyMs = latency,
+                                videoBitrate = configuredVideoBitrateBps,
+                                audioBitrate = configuredAudioBitrateBps
+                            )
+                            android.util.Log.d(
+                                "[BroadcastEngine]",
+                                "SRT descriptor (bonded): latency=${(latency ?: 500).coerceAtLeast(100)}ms video=${configuredVideoBitrateBps}bps audio=${configuredAudioBitrateBps}bps"
+                            )
+                            current.first.startStream(descriptor)
+                            applySrtSendCap(current.first, configuredVideoBitrateBps, configuredAudioBitrateBps)
+                        } catch (t: Throwable) {
+                            runCatching { proxy.stop() }
+                            bondingProxy = null
+                            bondingProxyKey = null
+                            throw t
+                        }
+                    } else {
+                        stopBondingProxy()
+                        val descriptor = buildSrtDescriptor(
+                            host = rawHost,
+                            port = rawPort,
+                            streamId = streamId,
+                            passphrase = passphrase,
+                            latencyMs = latency,
+                            videoBitrate = configuredVideoBitrateBps,
+                            audioBitrate = configuredAudioBitrateBps
+                        )
+                        android.util.Log.d(
+                            "[BroadcastEngine]",
+                            "SRT descriptor (direct): latency=${(latency ?: 500).coerceAtLeast(100)}ms video=${configuredVideoBitrateBps}bps audio=${configuredAudioBitrateBps}bps"
+                        )
+                        current.first.startStream(descriptor)
+                        applySrtSendCap(current.first, configuredVideoBitrateBps, configuredAudioBitrateBps)
                     }
                 }
             }
@@ -428,17 +665,42 @@ class BroadcastEngine(private val context: Context) {
             startForegroundService()
             startStatsPolling(current)
             startConnectionWatch(current)
+            PerfMonitor.setStreaming(true)
             emit("live", null)
         } catch (t: Throwable) {
+            stopBondingProxy()
             isStreamingRequested = false
+            PerfMonitor.setStreaming(false)
             emit("failed", t.message ?: t.toString())
             throw t
+        }
+    }
+
+    private fun resolveSrtlaTarget(host: String, port: Int, bonding: Boolean): Pair<String, Int>? {
+        val trimmed = host.trim()
+        if (trimmed.startsWith("srtla://", ignoreCase = true)) {
+            val parsed = runCatching { java.net.URI(trimmed) }.getOrNull()
+            val targetHost = parsed?.host?.takeIf { it.isNotBlank() }
+                ?: trimmed.substringAfter("://").substringBefore('/').substringBefore('?').substringBeforeLast(':')
+            val targetPort = parsed?.port?.takeIf { it > 0 } ?: port
+            if (targetHost.isNotBlank()) return targetHost to targetPort
+        }
+        return if (bonding) trimmed to port else null
+    }
+
+    private fun stopBondingProxy() {
+        synchronized(bondingPrepareLock) {
+            runCatching { bondingProxy?.stop() }
+            bondingProxy = null
+            bondingProxyKey = null
+            PerfMonitor.setBondingProxy(null)
         }
     }
 
     suspend fun stopStream() {
         isStreamingRequested = false
         isRecordingActive = false
+        PerfMonitor.setStreaming(false)
         statsJob?.cancel()
         audioLevelJob?.cancel()
         watchJob?.cancel()
@@ -452,17 +714,15 @@ class BroadcastEngine(private val context: Context) {
 
         streamer?.let {
             runCatching {
-                android.util.Log.d("[BroadcastEngine]", "Stopping first stream")
-                it.first.stopStream()
+                android.util.Log.d("[BroadcastEngine]", "Stopping stream pipeline")
+                it.stopStream()
             }
             runCatching {
-                android.util.Log.d("[BroadcastEngine]", "Stopping second stream (recording)")
-                it.second.stopStream()
-            }
-            runCatching {
-                android.util.Log.d("[BroadcastEngine]", "Closing streamer")
+                android.util.Log.d("[BroadcastEngine]", "Closing stream endpoints")
                 it.close()
             }
+            // Closing the outputs releases SRT sockets/sinks while leaving the
+            // camera preview target alive, so the next GO LIVE can reopen cleanly.
         }
 
         if (recordingFilePath != null) {
@@ -491,6 +751,7 @@ class BroadcastEngine(private val context: Context) {
         }
 
         stopAudioProbe()
+        stopBondingProxy()
         android.util.Log.d("[BroadcastEngine]", "Stream stopped")
         emit("stopped", null)
     }
@@ -520,24 +781,46 @@ class BroadcastEngine(private val context: Context) {
             cameraManager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == targetFacing
         } ?: return
         current.setCameraId(targetId)
-        // Re-apply preview surface to the new camera source
-        previewSurface?.let { surface ->
-                delay(100) // brief pause for camera switch to settle
-            val src = cameraSource()
-            if (src != null) {
-                src.setPreview(surface)
-                src.startPreview()
-            }
-        }
     }
 
     suspend fun setTorch(enabled: Boolean) {
         cameraSource()?.settings?.flash?.setIsEnable(enabled)
     }
 
+    private suspend fun applyDesiredCameraSettings(source: ICameraSource) {
+        try {
+            val settings = source.settings
+            desiredZoom?.let {
+                if (appliedZoom != it) {
+                    settings.zoom.setZoomRatio(it)
+                    appliedZoom = it
+                    android.util.Log.d("[BroadcastEngine]", "Applied pending zoom=$it")
+                }
+            }
+            desiredVideoStabilization?.let { enabled ->
+                if (appliedVideoStabilization != enabled) {
+                    settings.stabilization.setIsEnableVideo(enabled)
+                    settings.applyRepeatingSession()
+                    appliedVideoStabilization = enabled
+                    android.util.Log.d("[BroadcastEngine]", "Applied pending EIS=$enabled")
+                }
+            }
+        } catch (t: Throwable) {
+            android.util.Log.w("[BroadcastEngine]", "Apply pending camera settings failed: ${t.message}")
+        }
+    }
+
     suspend fun setZoom(ratio: Float) {
         android.util.Log.d("[BroadcastEngine]", "setZoom called with $ratio")
-        cameraSource()?.settings?.zoom?.setZoomRatio(ratio)
+        desiredZoom = ratio
+        val src = cameraSource() ?: return
+        if (appliedZoom == ratio) return
+        try {
+            src.settings.zoom.setZoomRatio(ratio)
+            appliedZoom = ratio
+        } catch (t: Throwable) {
+            android.util.Log.w("[BroadcastEngine]", "setZoom failed: ${t.message}")
+        }
     }
 
     fun getMaxZoom(): Float {
@@ -687,9 +970,17 @@ class BroadcastEngine(private val context: Context) {
     }
 
     suspend fun camera2SetVideoStabilization(enabled: Boolean) {
+        desiredVideoStabilization = enabled
         val src = cameraSource() ?: return
-        src.settings.stabilization.setIsEnableVideo(enabled)
-        src.settings.applyRepeatingSession()
+        if (appliedVideoStabilization == enabled) return
+        try {
+            src.settings.stabilization.setIsEnableVideo(enabled)
+            src.settings.applyRepeatingSession()
+            appliedVideoStabilization = enabled
+            android.util.Log.d("[BroadcastEngine]", "Video stabilization set to $enabled")
+        } catch (t: Throwable) {
+            android.util.Log.w("[BroadcastEngine]", "setVideoStabilization failed: ${t.message}")
+        }
     }
 
     suspend fun camera2SetFlashMode(mode: String) {
@@ -742,30 +1033,67 @@ class BroadcastEngine(private val context: Context) {
         }
     }
 
-    fun setPreviewSurface(surface: android.view.Surface?) {
-        // surfaceChanged/surfaceCreated can fire repeatedly; reattaching an
-        // already-attached surface restarts the camera preview and can freeze it.
-        if (surface != null && surface === previewSurface && surface === attachedPreviewSurface) return
-        previewSurface = surface
-        if (surface == null || !surface.isValid) {
-            attachedPreviewSurface = null
-            previewAttachJob?.cancel()
-            return
-        }
+    private fun startPreviewAttachmentWatcher() {
         previewAttachJob?.cancel()
         previewAttachJob = scope.launch {
-            val src = cameraSource() ?: return@launch
-            try {
-                if (attachedPreviewSurface !== surface) {
-                    try { src.stopPreview() } catch (_: Exception) {}
-                    src.setPreview(surface)
-                    src.startPreview()
-                    attachedPreviewSurface = surface
-                    android.util.Log.d("[BroadcastEngine]", "StreamPack setPreview surface succeeded (re-attached)")
+            while (isActive) {
+                val surface = previewSurface
+                val source = cameraSource()
+                if (surface != null && surface.isValid && source != null) {
+                    val needsSet = attachedPreviewSurface !== surface || attachedPreviewSource !== source
+                    val needsStart = !source.isPreviewingFlow.value
+                    if (needsSet || needsStart) {
+                        try {
+                            if (needsSet) {
+                                source.setPreview(surface)
+                                attachedPreviewSurface = surface
+                                attachedPreviewSource = source
+                                appliedZoom = null
+                                appliedVideoStabilization = null
+                            }
+                            if (!source.isPreviewingFlow.value) {
+                                source.startPreview()
+                                // Camera session becomes active shortly after startPreview; apply
+                                // pending zoom/EIS after it is ready (otherwise settings are lost).
+                                scope.launch {
+                                    delay(350)
+                                    cameraSource()?.let { applyDesiredCameraSettings(it) }
+                                    delay(900)
+                                    cameraSource()?.let { applyDesiredCameraSettings(it) }
+                                }
+                            }
+                            android.util.Log.i("[BroadcastEngine]", "Preview ready (set=$needsSet start=$needsStart)")
+                            delay(300)
+                        } catch (t: Throwable) {
+                            attachedPreviewSurface = null
+                            attachedPreviewSource = null
+                            android.util.Log.w("[BroadcastEngine]", "Preview attach failed: ${t.message}")
+                            delay(300)
+                        }
+                    } else {
+                        delay(300)
+                    }
+                } else {
+                    delay(100)
                 }
-            } catch (e: Exception) {
-                android.util.Log.w("[BroadcastEngine]", "StreamPack setPreview surface error: ${e.message}")
             }
+        }
+    }
+
+    fun setPreviewSurface(surface: android.view.Surface?) {
+        if (surface == null || !surface.isValid) {
+            if (previewSurface != null) {
+                previewSurface = null
+                attachedPreviewSurface = null
+                attachedPreviewSource = null
+            }
+            return
+        }
+        if (surface === previewSurface && surface === attachedPreviewSurface) return
+        previewSurface = surface
+        if (surface !== attachedPreviewSurface) {
+            attachedPreviewSurface = null
+            attachedPreviewSource = null
         }
     }
     suspend fun camera2SetFocusDistance(distance: Float) {
@@ -773,42 +1101,109 @@ class BroadcastEngine(private val context: Context) {
         cam.setLensDistance(distance)
     }
 
+    private fun activeSensorRect(source: ICameraSource): android.graphics.Rect {
+        val active = source.settings.characteristics.get(
+            android.hardware.camera2.CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE
+        )
+        return if (active != null && active.width() > 0 && active.height() > 0) {
+            android.graphics.Rect(active)
+        } else {
+            android.graphics.Rect(0, 0, 2000, 2000)
+        }
+    }
+
     /** Tap-to-focus: normalized coords 0..1 relative to active preview box */
     suspend fun camera2SetFocusPoint(x: Float, y: Float) {
         val source = cameraSource() ?: return
-        val regionSize = 200
-        val span = 2000
-        val cx = (x.coerceIn(0f, 1f) * span).toInt().coerceIn(0, span - regionSize)
-        val cy = (y.coerceIn(0f, 1f) * span).toInt().coerceIn(0, span - regionSize)
-        val rect = android.hardware.camera2.params.MeteringRectangle(cx, cy, regionSize, regionSize, 1)
-        source.settings.focus.setAutoMode(android.hardware.camera2.CaptureRequest.CONTROL_AF_MODE_AUTO)
-        source.settings.focus.setMeteringRegions(listOf(rect))
-        source.settings.exposure.setMeteringRegions(listOf(rect))
-        source.settings.applyRepeatingSession()
+        try {
+            val settings = source.settings
+            val active = activeSensorRect(source)
+            val regionSize = (minOf(active.width(), active.height()) / 8).coerceAtLeast(1)
+            val cx = (active.left + x.coerceIn(0f, 1f) * active.width() - regionSize / 2f)
+                .toInt().coerceIn(active.left, active.right - regionSize)
+            val cy = (active.top + y.coerceIn(0f, 1f) * active.height() - regionSize / 2f)
+                .toInt().coerceIn(active.top, active.bottom - regionSize)
+            val rect = android.hardware.camera2.params.MeteringRectangle(
+                cx, cy, regionSize, regionSize,
+                android.hardware.camera2.params.MeteringRectangle.METERING_WEIGHT_MAX
+            )
+            val afMode = settings.focus.availableAutoModes.let { modes ->
+                if (android.hardware.camera2.CaptureRequest.CONTROL_AF_MODE_AUTO in modes) {
+                    android.hardware.camera2.CaptureRequest.CONTROL_AF_MODE_AUTO
+                } else {
+                    android.hardware.camera2.CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+                }
+            }
+            // Tap-to-focus only affects AF; leave AE metering/exposure untouched.
+            settings.set(
+                android.hardware.camera2.CaptureRequest.CONTROL_AF_TRIGGER,
+                android.hardware.camera2.CameraMetadata.CONTROL_AF_TRIGGER_CANCEL
+            )
+            settings.applyRepeatingSession()
+            settings.set(android.hardware.camera2.CaptureRequest.CONTROL_AF_MODE, afMode)
+            settings.set(android.hardware.camera2.CaptureRequest.CONTROL_AF_REGIONS, arrayOf(rect))
+            settings.set(
+                android.hardware.camera2.CaptureRequest.CONTROL_AF_TRIGGER,
+                android.hardware.camera2.CameraMetadata.CONTROL_AF_TRIGGER_START
+            )
+            settings.applyRepeatingSession()
+            android.util.Log.d("[BroadcastEngine]", "Tap-to-focus AF triggered at ($cx,$cy) size=$regionSize mode=$afMode")
+        } catch (t: Throwable) {
+            android.util.Log.w("[BroadcastEngine]", "Tap focus failed: ${t.message}")
+        }
     }
 
-    /** Reset focus back to continuous video auto focus and clear metering regions */
+    /** Reset focus back to continuous video auto focus and full-frame metering */
     suspend fun camera2ResetFocus() {
         val source = cameraSource() ?: return
-        val continuousMode = android.hardware.camera2.CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
-        if (continuousMode in source.settings.focus.availableAutoModes) {
-            source.settings.focus.setAutoMode(continuousMode)
-        } else {
-            source.settings.focus.setAutoMode(android.hardware.camera2.CaptureRequest.CONTROL_AF_MODE_AUTO)
+        try {
+            val settings = source.settings
+            val active = activeSensorRect(source)
+            val fullFrame = android.hardware.camera2.params.MeteringRectangle(
+                active,
+                android.hardware.camera2.params.MeteringRectangle.METERING_WEIGHT_MAX
+            )
+            val continuousMode = settings.focus.availableAutoModes.let { modes ->
+                if (android.hardware.camera2.CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO in modes) {
+                    android.hardware.camera2.CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+                } else {
+                    android.hardware.camera2.CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+                }
+            }
+            // Reset only AF metering; never touch AE_REGIONS so exposure stays independent.
+            settings.set(
+                android.hardware.camera2.CaptureRequest.CONTROL_AF_TRIGGER,
+                android.hardware.camera2.CameraMetadata.CONTROL_AF_TRIGGER_CANCEL
+            )
+            settings.applyRepeatingSession()
+            settings.set(android.hardware.camera2.CaptureRequest.CONTROL_AF_MODE, continuousMode)
+            settings.set(android.hardware.camera2.CaptureRequest.CONTROL_AF_REGIONS, arrayOf(fullFrame))
+            settings.applyRepeatingSession()
+        } catch (t: Throwable) {
+            android.util.Log.w("[BroadcastEngine]", "Reset focus failed: ${t.message}")
         }
-        source.settings.focus.setMeteringRegions(emptyList())
-        source.settings.exposure.setMeteringRegions(emptyList())
-        source.settings.applyRepeatingSession()
     }
 
     suspend fun dispose() {
+        previewAttachJob?.cancel()
+        previewAttachJob = null
+        attachedPreviewSurface = null
+        attachedPreviewSource = null
+        desiredZoom = null
+        appliedZoom = null
+        desiredVideoStabilization = null
+        appliedVideoStabilization = null
+        stopBondingProxy()
         orientationListener?.disable()
         orientationListener = null
         isStreamingRequested = false
         isRecordingActive = false
         stopHistogram()
+        PerfMonitor.stop()
         statsJob?.cancel()
         audioLevelJob?.cancel()
+        networkSignalJob?.cancel()
+        networkSignalJob = null
         watchJob?.cancel()
         webRtcJob?.cancel()
         try { webRtcSocket?.close() } catch (_: Exception) {}
@@ -953,6 +1348,19 @@ class BroadcastEngine(private val context: Context) {
         }
     }
 
+    private fun startNetworkSignalPolling() {
+        networkSignalJob?.cancel()
+        networkSignalJob = scope.launch(Dispatchers.IO) {
+            while (isActive) {
+                val snapshot = runCatching { bondingStatsMonitor.sample(bondingProxy) }
+                    .getOrDefault(BondingStatsMonitor.emptyStats())
+                lastNetworkSignals = snapshot
+                onStats?.invoke(snapshot + mapOf("kind" to "network"))
+                delay(1000)
+            }
+        }
+    }
+
     private fun startStatsPolling(current: DualStreamer) {
         initAudioProbe()
         statsJob?.cancel()
@@ -968,11 +1376,14 @@ class BroadcastEngine(private val context: Context) {
                 val bitrateMbps = if (stats != null) String.format(Locale.US, "%.2f", stats.mbpsSendRate) else "0.00"
                 val rtt = stats?.msRTT ?: 0
                 val dropped = stats?.pktSndDropTotal ?: 0
-                android.util.Log.d("[ThermalDiag]", "Battery: ${batteryTemp}°C | ThermalStatus: $thermalStatus | Bitrate: ${bitrateMbps} Mbps | RTT: ${rtt}ms | Dropped: $dropped")
+                if (debugLogs) {
+                    android.util.Log.d("[ThermalDiag]", "Battery: ${batteryTemp}°C | ThermalStatus: $thermalStatus | Bitrate: ${bitrateMbps} Mbps | RTT: ${rtt}ms | Dropped: $dropped")
+                }
 
                 if (stats != null) {
                     lastStats = stats
                     onStats?.invoke(mapOf(
+                        "kind" to "stats",
                         "bitrateBps" to (stats.mbpsSendRate * 1_000_000).toLong(),
                         "rttMs" to stats.msRTT,
                         "packetsSent" to stats.pktSentTotal,
@@ -981,7 +1392,7 @@ class BroadcastEngine(private val context: Context) {
                         "bandwidthMbps" to stats.mbpsBandwidth,
                         "batteryTemp" to batteryTemp,
                         "thermalStatus" to thermalStatus,
-                    ))
+                    ) + lastNetworkSignals)
                 }
                 delay(1000)
             }
@@ -990,9 +1401,11 @@ class BroadcastEngine(private val context: Context) {
         audioLevelJob?.cancel()
         audioLevelJob = scope.launch(Dispatchers.IO) {
             while (isActive) {
+                val readStartNs = System.nanoTime()
                 val audioLevelDb = readAudioLevelDb()
+                PerfMonitor.recordAudioProbeRead(System.nanoTime() - readStartNs)
                 if (audioLevelDb != null) {
-                    onStats?.invoke(mapOf("audioLevelDb" to audioLevelDb))
+                    onStats?.invoke(mapOf("kind" to "audio", "audioLevelDb" to audioLevelDb))
                 }
                 delay(33)
             }

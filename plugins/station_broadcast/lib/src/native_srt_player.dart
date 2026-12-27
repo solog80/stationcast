@@ -4,6 +4,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 
+import 'android_platform_view.dart';
+
 const String _viewType = 'tv.stationcast/srt_player';
 
 class NativeSrtPlayer extends StatefulWidget {
@@ -30,11 +32,29 @@ class NativeSrtPlayer extends StatefulWidget {
 
 class _NativeSrtPlayerState extends State<NativeSrtPlayer> {
   int? _viewId;
+  bool? _useHcpp;
+
+  @override
+  void initState() {
+    super.initState();
+    if (defaultTargetPlatform == TargetPlatform.android) {
+      androidPlatformViewUsesHcpp().then((supported) {
+        if (mounted) setState(() => _useHcpp = supported);
+      });
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
     switch (defaultTargetPlatform) {
       case TargetPlatform.android:
+        final useHcpp = _useHcpp;
+        if (useHcpp == null) {
+          return const ColoredBox(
+            color: Colors.black,
+            child: Center(child: CircularProgressIndicator()),
+          );
+        }
         return PlatformViewLink(
           viewType: _viewType,
           surfaceFactory: (context, controller) => AndroidViewSurface(
@@ -43,13 +63,27 @@ class _NativeSrtPlayerState extends State<NativeSrtPlayer> {
             hitTestBehavior: PlatformViewHitTestBehavior.transparent,
           ),
           onCreatePlatformView: (params) {
-            final controller = PlatformViewsService.initExpensiveAndroidView(
-              id: params.id,
-              viewType: _viewType,
-              layoutDirection: TextDirection.ltr,
-              creationParams: <String, dynamic>{'url': widget.url, 'maxHeight': widget.maxHeight, 'bufferMs': widget.bufferMs},
-              creationParamsCodec: const StandardMessageCodec(),
-            );
+            final creationParams =
+                <String, dynamic>{
+                  'url': widget.url,
+                  'maxHeight': widget.maxHeight,
+                  'bufferMs': widget.bufferMs,
+                };
+            final controller = useHcpp
+                ? PlatformViewsService.initHybridAndroidView(
+                    id: params.id,
+                    viewType: _viewType,
+                    layoutDirection: TextDirection.ltr,
+                    creationParams: creationParams,
+                    creationParamsCodec: const StandardMessageCodec(),
+                  )
+                : PlatformViewsService.initExpensiveAndroidView(
+                    id: params.id,
+                    viewType: _viewType,
+                    layoutDirection: TextDirection.ltr,
+                    creationParams: creationParams,
+                    creationParamsCodec: const StandardMessageCodec(),
+                  );
             controller.addOnPlatformViewCreatedListener((id) {
               _viewId = id;
               _sendVolume(id, widget.muted);

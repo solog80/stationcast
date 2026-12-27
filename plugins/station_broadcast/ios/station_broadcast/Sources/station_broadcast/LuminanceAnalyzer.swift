@@ -20,7 +20,11 @@ final class LuminanceAnalyzer: NSObject, MediaMixerOutput {
         lastSendTime = now
 
         guard let imageBuffer = sampleBuffer.imageBuffer else { return }
-        guard let bins = computeLuminanceHistogram(from: imageBuffer) else { return }
+        let startNs = DispatchTime.now().uptimeNanoseconds
+        let computed = computeLuminanceHistogram(from: imageBuffer)
+        PerfMonitor.shared.recordHistogramTick(
+            durationNanos: DispatchTime.now().uptimeNanoseconds - startNs)
+        guard let bins = computed else { return }
         onHistogram?(bins)
     }
 
